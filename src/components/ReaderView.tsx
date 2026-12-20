@@ -1,0 +1,703 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  Download,
+  Eraser,
+  Highlighter,
+  Minus,
+  MousePointer2,
+  PanelRight,
+  PenLine,
+  Plus,
+  Printer,
+  Search,
+  StickyNote,
+  Trash2,
+  Undo2,
+  X,
+} from 'lucide-react';
+import type {
+  AnnotationColor,
+  AnnotationRecord,
+  PageTextEntry,
+  PdfDocumentMeta,
+  ToolMode,
+} from '../types';
+import { ANNOTATION_COLORS } from '../types';
+import {
+  extractPageTextsIncremental,
+  openPdfFromBlob,
+  type OpenedPdfHandle,
+} from '../services/pdfEngine';
+import { formatBytes } from '../utils/format';
+import { PdfPageCanvas } from './PdfPageCanvas';
+
+interface ReaderViewProps {
+  doc: PdfDocumentMeta;
+  blob: Blob | null;
+  annotations: AnnotationRecord[];
+  initialPage?: number;
+  initialAnnotationId?: string | null;
+  onBack: () => void;
+  onPageChange: (page: number) => void;
+  onSaveAnnotation: (ann: AnnotationRecord) => void;
+  onDeleteAnnotation: (id: string) => void;
+  onUndoLastDelete: () => void;
+  canUndo: boolean;
+  onPageTextsBatch: (docId: string, entries: PageTextEntry[], lastPage: number) => void;
+  onOpenSearch: () => void;
+  onOpenPrint: () => void;
+  onDownloadRemotePdf: () => void;
+}
+
+const TOOL_ITEMS: Array<{ id: ToolMode; label: string; icon: typeof MousePointer2 }> = [
+  { id: 'select', label: 'Pan', icon: MousePointer2 },
+  { id: 'highlight', label: 'Highlight', icon: Highlighter },
+  { id: 'ink', label: 'Ink', icon: PenLine },
+  { id: 'note', label: 'Note', icon: StickyNote },
+  { id: 'eraser', label: 'Erase', icon: Eraser },
+];
+
+const COLOR_KEYS: AnnotationColor[] = ['amber', 'sage', 'sky', 'coral', 'ink'];
+
+export function ReaderView({
+  doc,
+  blob,
+  annotations,
+  initialPage,
+  initialAnnotationId,
+  onBack,
+  onPageChange,
+  onSaveAnnotation,
+  onDeleteAnnotation,
+  onUndoLastDelete,
+  canUndo,
+  onPageTextsBatch,
+  onOpenSearch,
+  onOpenPrint,
+  onDownloadRemotePdf,
+}: ReaderViewProps) {
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const [pdfHandle, setPdfHandle] = useState<OpenedPdfHandle | null>(null);
+  const [baseSize, setBaseSize] = useState<{ w: number; h: number }>({ w: 595, h: 842 });
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [isLoading, setIsLoading] = useState<boolean>(Boolean(blob));
+  const [currentPage, setCurrentPage] = useState<number>(initialPage || doc.lastPage || 1);
+  const [pageInput, setPageInput] = useState<string>(String(initialPage || doc.lastPage || 1));
+  const [scale, setScale] = useState<number>(() =>
+    typeof window !== 'undefined' && window.innerWidth < 640 ? 0.62 : 1.05
+  );
+  const [toolMode, setToolMode] = useState<ToolMode>('select');
+  const [activeColor, setActiveColor] = useState<AnnotationColor>('amber');
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+  );
+  const [selectedAnnId, setSelectedAnnId] = useState<string | null>(initialAnnotationId || null);
+  const [indexingPage, setIndexingPage] = useState<number>(doc.indexedPages || 0);
+  const [showMobileColors, setShowMobileColors] = useState(false);
+
+  const activeAnnotations = useMemo(
+    () =>
+      annotations
+        .filter((a) => !a.deleted && a.docId === doc.id)
+        .sort((a, b) => (a.page !== b.page ? a.page - b.page : a.createdAt - b.createdAt)),
+    [annotations, doc.id]
+  );
+
+  const selectedAnn = useMemo(
+    () => activeAnnotations.find((a) => a.id === selectedAnnId) || null,
+    [activeAnnotations, selectedAnnId]
+  );
+
+  // Load PDF document from Blob lazily via ObjectURL
+  useEffect(() => {
+    if (!blob) {
+      setPdfHandle(null);
+      setIsLoading(false);
+      return;
+    }
+    let cancelled = false;
+    let opened: OpenedPdfHandle | null = null;
+    setIsLoading(true);
+    setLoadError(null);
+
+    openPdfFromBlob(blob)
+      .then(async (handle) => {
+        if (cancelled) {
+          await handle.dispose();
+          return;
+        }
+        opened = handle;
+        const firstPage = await handle.doc.getPage(1);
+        const vp = firstPage.getViewport({ scale: 1 });
+        setBaseSize({ w: vp.width, h: vp.height });
+        setPdfHandle(handle);
+        setIsLoading(false);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setLoadError(err instanceof Error ? err.message : 'Unable to render this PDF.');
+          setIsLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      opened?.dispose();
+    };
+  }, [blob]);
+
+  // Auto-fit PDF page cleanly whenever viewport is narrower than the page (e.g. Android portrait or resize)
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!pdfHandle || !el) return;
+
+    const fitIfNeeded = () => {
+      const horizPad = window.innerWidth < 640 ? 24 : 64;
+      const availW = el.clientWidth - horizPad;
+      if (availW <= 120) return;
+      if (availW < baseSize.w * 1.05) {
+        const fitted = Math.max(0.45, Math.min(1.0, Number((availW / baseSize.w).toFixed(2))));
+        setScale((prev) => (prev * baseSize.w > availW + 8 ? fitted : prev));
+      }
+    };
+
+    fitIfNeeded();
+    const ro = new ResizeObserver(fitIfNeeded);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [pdfHandle, baseSize.w]);
+
+  // Incremental background text indexing (non-blocking for 500+ pages)
+  useEffect(() => {
+    if (!pdfHandle) return;
+    if (doc.indexedPages >= pdfHandle.pageCount) return;
+
+    let stop = false;
+    extractPageTextsIncremental({
+      pdfDoc: pdfHandle.doc,
+      docId: doc.id,
+      startPage: Math.max(1, doc.indexedPages + 1),
+      batchSize: 6,
+      shouldStop: () => stop,
+      onBatch: async (entries, lastProcessed) => {
+        setIndexingPage(lastProcessed);
+        await onPageTextsBatch(doc.id, entries, lastProcessed);
+      },
+    });
+    return () => {
+      stop = true;
+    };
+    // Intentionally run once per opened PDF handle
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pdfHandle, doc.id]);
+
+  // Jump helper
+  const jumpToPage = useCallback(
+    (pageNum: number) => {
+      const total = pdfHandle?.pageCount || doc.pageCount;
+      const clamped = Math.max(1, Math.min(total, pageNum));
+      setCurrentPage(clamped);
+      setPageInput(String(clamped));
+      onPageChange(clamped);
+      const target = scrollContainerRef.current?.querySelector(`[data-page-number="${clamped}"]`);
+      target?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    },
+    [pdfHandle, doc.pageCount, onPageChange]
+  );
+
+  // Sync external initialPage jumps (e.g. from search results)
+  useEffect(() => {
+    if (initialPage && pdfHandle) {
+      const timer = setTimeout(() => jumpToPage(initialPage), 120);
+      return () => clearTimeout(timer);
+    }
+  }, [initialPage, pdfHandle, jumpToPage]);
+
+  useEffect(() => {
+    if (initialAnnotationId) {
+      setSelectedAnnId(initialAnnotationId);
+      setSidebarOpen(true);
+    }
+  }, [initialAnnotationId]);
+
+  const handleVisiblePage = useCallback(
+    (pageNum: number) => {
+      setCurrentPage(pageNum);
+      setPageInput(String(pageNum));
+      onPageChange(pageNum);
+    },
+    [onPageChange]
+  );
+
+  const handleSelectAnnotation = (ann: AnnotationRecord) => {
+    setSelectedAnnId(ann.id);
+    setSidebarOpen(true);
+  };
+
+  const handleUpdateSelected = (patch: Partial<AnnotationRecord>) => {
+    if (!selectedAnn) return;
+    onSaveAnnotation({ ...selectedAnn, ...patch, updatedAt: Date.now() });
+  };
+
+  const totalPages = pdfHandle?.pageCount || doc.pageCount;
+  const pageNumbers = useMemo(
+    () => Array.from({ length: totalPages }, (_, i) => i + 1),
+    [totalPages]
+  );
+
+  const indexPct = totalPages > 0 ? Math.min(100, Math.round((indexingPage / totalPages) * 100)) : 0;
+
+  return (
+    <div className="flex-1 flex flex-col min-h-0 overflow-hidden bg-[#EFEDE8] dark:bg-[#111110]">
+      {/* Compact Contextual Reader Bar (48px mobile height) */}
+      <div className="no-print shrink-0 h-12 sm:h-13 border-b border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] px-2 sm:px-4 flex items-center justify-between gap-2 z-20">
+        <div className="flex items-center gap-1.5 sm:gap-3 min-w-0">
+          <button
+            type="button"
+            onClick={onBack}
+            aria-label="Back to library"
+            className="p-2 rounded-lg text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] hover:bg-black/5 dark:hover:bg-white/5 shrink-0 min-h-[40px] min-w-[40px] flex items-center justify-center"
+          >
+            <ArrowLeft className="w-4 h-4" />
+          </button>
+          <span className="font-display text-sm sm:text-base font-semibold text-[#1C1B18] dark:text-[#ECEAE4] truncate max-w-[140px] sm:max-w-[260px]">
+            {doc.title}
+          </span>
+          {indexingPage > 0 && indexingPage < totalPages && (
+            <span className="hidden lg:inline text-[11px] font-mono-tabular text-[#62605A] dark:text-[#9A968C] whitespace-nowrap">
+              Indexing {indexPct}%
+            </span>
+          )}
+        </div>
+
+        {/* Center page jumper & desktop zoom */}
+        <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const parsed = Number.parseInt(pageInput, 10);
+              if (Number.isFinite(parsed)) jumpToPage(parsed);
+            }}
+            className="flex items-center gap-1 text-xs font-mono-tabular text-[#62605A] dark:text-[#9A968C]"
+          >
+            <label htmlFor="reader-page-input" className="sr-only">
+              Page number
+            </label>
+            <input
+              id="reader-page-input"
+              type="text"
+              inputMode="numeric"
+              value={pageInput}
+              onChange={(e) => setPageInput(e.target.value)}
+              className="w-10 text-center rounded border border-[#E5E3DC] dark:border-[#2E2C28] bg-[#F8F7F4] dark:bg-[#141413] text-[#1C1B18] dark:text-[#ECEAE4] py-1 text-xs"
+            />
+            <span className="whitespace-nowrap">/ {totalPages}</span>
+          </form>
+
+          <div className="hidden md:flex items-center gap-1 border-l border-[#E5E3DC] dark:border-[#2E2C28] pl-3">
+            <button
+              type="button"
+              onClick={() => setScale((s) => Math.max(0.45, Number((s - 0.15).toFixed(2))))}
+              aria-label="Zoom out"
+              className="p-1.5 rounded text-[#62605A] dark:text-[#9A968C] hover:bg-black/5 dark:hover:bg-white/5"
+            >
+              <Minus className="w-3.5 h-3.5" />
+            </button>
+            <span className="font-mono-tabular text-xs w-11 text-center text-[#1C1B18] dark:text-[#ECEAE4]">
+              {Math.round(scale * 100)}%
+            </span>
+            <button
+              type="button"
+              onClick={() => setScale((s) => Math.min(2.6, Number((s + 0.15).toFixed(2))))}
+              aria-label="Zoom in"
+              className="p-1.5 rounded text-[#62605A] dark:text-[#9A968C] hover:bg-black/5 dark:hover:bg-white/5"
+            >
+              <Plus className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+
+        {/* Right contextual actions */}
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={onOpenSearch}
+            aria-label="Search document and notes"
+            className="p-2 rounded-lg text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] hover:bg-black/5 dark:hover:bg-white/5 min-h-[40px] min-w-[40px] flex items-center justify-center"
+          >
+            <Search className="w-4 h-4" />
+          </button>
+          {blob && (
+            <button
+              type="button"
+              onClick={onOpenPrint}
+              aria-label="Print or export page range"
+              className="p-2 rounded-lg text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] hover:bg-black/5 dark:hover:bg-white/5 min-h-[40px] min-w-[40px] flex items-center justify-center"
+            >
+              <Printer className="w-4 h-4" />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setSidebarOpen((o) => !o)}
+            aria-label={sidebarOpen ? 'Hide notes panel' : 'Show notes panel'}
+            className={`p-2 rounded-lg transition-colors min-h-[40px] min-w-[40px] flex items-center justify-center ${
+              sidebarOpen
+                ? 'text-[#1B5E63] dark:text-[#5EB5BC] bg-[#1B5E63]/10 dark:bg-[#5EB5BC]/15'
+                : 'text-[#62605A] dark:text-[#9A968C] hover:bg-black/5 dark:hover:bg-white/5'
+            }`}
+          >
+            <PanelRight className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+
+      {/* Desktop Annotation Toolbar (hidden on mobile — bottom thumb bar handles mobile) */}
+      <div className="no-print hidden sm:flex shrink-0 h-11 border-b border-[#E5E3DC] dark:border-[#2E2C28] bg-[#F8F7F4] dark:bg-[#181715] px-4 items-center justify-between gap-4 z-10">
+        <div className="flex items-center gap-1" role="toolbar" aria-label="Annotation tools">
+          {TOOL_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const active = toolMode === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                aria-pressed={active}
+                onClick={() => setToolMode(item.id)}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  active
+                    ? 'bg-[#1B5E63] text-white dark:bg-[#5EB5BC] dark:text-[#111110]'
+                    : 'text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] hover:bg-black/5 dark:hover:bg-white/5'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" aria-hidden="true" />
+                {item.label}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex items-center gap-3">
+          <div className="flex items-center gap-1.5" role="group" aria-label="Highlight and note color">
+            {COLOR_KEYS.map((key) => {
+              const color = ANNOTATION_COLORS[key];
+              const isSelected = activeColor === key;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  aria-label={`Color ${color.label}`}
+                  aria-pressed={isSelected}
+                  onClick={() => setActiveColor(key)}
+                  className={`w-5 h-5 rounded-full transition-transform ${color.dotClass} ${
+                    isSelected
+                      ? 'ring-2 ring-offset-2 ring-[#1B5E63] dark:ring-[#5EB5BC] dark:ring-offset-[#181715] scale-105'
+                      : 'opacity-75 hover:opacity-100'
+                  }`}
+                />
+              );
+            })}
+          </div>
+          {canUndo && (
+            <button
+              type="button"
+              onClick={onUndoLastDelete}
+              className="inline-flex items-center gap-1 text-xs text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] px-2 py-1 rounded hover:bg-black/5 dark:hover:bg-white/5"
+            >
+              <Undo2 className="w-3.5 h-3.5" aria-hidden="true" />
+              Undo
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Main Split Workspace */}
+      <div className="flex-1 flex min-h-0 relative overflow-hidden">
+        {/* Scrollable PDF Viewport */}
+        <div
+          ref={scrollContainerRef}
+          className="flex-1 overflow-auto studio-scroll px-3 sm:px-8 py-6 pb-24 sm:pb-10"
+        >
+          {!blob ? (
+            <div className="max-w-md mx-auto my-16 rounded-xl border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] p-8 text-center">
+              <h2 className="font-display text-xl font-semibold text-[#1C1B18] dark:text-[#ECEAE4]">
+                PDF file not stored on this device
+              </h2>
+              <p className="mt-2 text-sm text-[#62605A] dark:text-[#9A968C] leading-relaxed">
+                Your {activeAnnotations.length} synced notes and highlights are already available in the side panel. Download the {formatBytes(doc.sizeBytes)} PDF from your private GitHub repository when on Wi-Fi.
+              </p>
+              <button
+                type="button"
+                onClick={onDownloadRemotePdf}
+                className="mt-5 inline-flex items-center gap-2 rounded-lg bg-[#1B5E63] hover:bg-[#14494D] text-white px-4 py-2.5 text-sm font-medium transition-colors"
+              >
+                <Download className="w-4 h-4" aria-hidden="true" />
+                Download PDF
+              </button>
+            </div>
+          ) : isLoading ? (
+            <div className="max-w-md mx-auto my-20 text-center text-sm text-[#62605A] dark:text-[#9A968C]">
+              Opening {doc.title}…
+            </div>
+          ) : loadError ? (
+            <div className="max-w-md mx-auto my-16 rounded-xl border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] p-6 text-center">
+              <p className="text-sm font-medium text-[#B9382C] dark:text-[#F08A80]">
+                Could not display this PDF
+              </p>
+              <p className="mt-2 text-xs text-[#62605A] dark:text-[#9A968C]">{loadError}</p>
+            </div>
+          ) : pdfHandle ? (
+            <div className="space-y-5">
+              {pageNumbers.map((pageNum) => (
+                <PdfPageCanvas
+                  key={`${doc.id}-p${pageNum}`}
+                  pdfDoc={pdfHandle.doc}
+                  docId={doc.id}
+                  pageNumber={pageNum}
+                  baseWidth={baseSize.w}
+                  baseHeight={baseSize.h}
+                  scale={scale}
+                  annotations={activeAnnotations}
+                  toolMode={toolMode}
+                  activeColor={activeColor}
+                  selectedAnnotationId={selectedAnnId}
+                  onAddAnnotation={onSaveAnnotation}
+                  onDeleteAnnotation={onDeleteAnnotation}
+                  onSelectAnnotation={handleSelectAnnotation}
+                  onVisible={handleVisiblePage}
+                />
+              ))}
+            </div>
+          ) : null}
+        </div>
+
+        {/* Notes & Annotations Side Panel (Drawer on mobile) */}
+        {sidebarOpen && (
+          <aside
+            aria-label="Notes and annotations"
+            className="no-print absolute sm:static inset-y-0 right-0 w-full sm:w-80 lg:w-96 border-l border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] flex flex-col z-30 shrink-0 shadow-lg sm:shadow-none"
+          >
+            <div className="shrink-0 h-12 px-4 border-b border-[#E5E3DC] dark:border-[#2E2C28] flex items-center justify-between">
+              <div className="text-xs font-semibold text-[#1C1B18] dark:text-[#ECEAE4] tabular-nums">
+                Notes & Marks · {activeAnnotations.length}
+              </div>
+              <button
+                type="button"
+                onClick={() => setSidebarOpen(false)}
+                aria-label="Close notes panel"
+                className="p-1.5 rounded text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Active Annotation Editor */}
+            {selectedAnn && (
+              <div className="shrink-0 p-4 border-b border-[#E5E3DC] dark:border-[#2E2C28] bg-[#F8F7F4] dark:bg-[#161513] space-y-3">
+                <div className="flex items-center justify-between text-xs text-[#62605A] dark:text-[#9A968C]">
+                  <span className="font-mono-tabular">
+                    Page {selectedAnn.page} · {selectedAnn.type}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => jumpToPage(selectedAnn.page)}
+                      className="text-[#1B5E63] dark:text-[#5EB5BC] hover:underline"
+                    >
+                      Jump
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onDeleteAnnotation(selectedAnn.id);
+                        setSelectedAnnId(null);
+                      }}
+                      aria-label="Delete selected annotation"
+                      className="text-[#B9382C] dark:text-[#F08A80] hover:opacity-80"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label htmlFor="note-title-input" className="sr-only">
+                    Note title
+                  </label>
+                  <input
+                    id="note-title-input"
+                    type="text"
+                    placeholder="Title (optional)"
+                    value={selectedAnn.title || ''}
+                    onChange={(e) => handleUpdateSelected({ title: e.target.value })}
+                    className="w-full rounded-md border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] px-3 py-2 text-sm font-medium text-[#1C1B18] dark:text-[#ECEAE4] placeholder:text-[#8E8B84]"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="note-body-input" className="sr-only">
+                    Note content
+                  </label>
+                  <textarea
+                    id="note-body-input"
+                    rows={3}
+                    placeholder="Add note text (searchable offline across books)…"
+                    value={selectedAnn.content || ''}
+                    onChange={(e) => handleUpdateSelected({ content: e.target.value })}
+                    className="w-full rounded-md border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] px-3 py-2 text-sm text-[#1C1B18] dark:text-[#ECEAE4] placeholder:text-[#8E8B84] resize-none leading-relaxed"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    {COLOR_KEYS.map((ck) => (
+                      <button
+                        key={ck}
+                        type="button"
+                        aria-label={`Set annotation color to ${ANNOTATION_COLORS[ck].label}`}
+                        onClick={() => handleUpdateSelected({ color: ck })}
+                        className={`w-4 h-4 rounded-full ${ANNOTATION_COLORS[ck].dotClass} ${
+                          selectedAnn.color === ck ? 'ring-2 ring-offset-1 ring-[#1B5E63]' : 'opacity-65'
+                        }`}
+                      />
+                    ))}
+                  </div>
+                  <input
+                    type="text"
+                    aria-label="Tags (comma separated)"
+                    placeholder="tags, comma…"
+                    value={(selectedAnn.tags || []).join(', ')}
+                    onChange={(e) =>
+                      handleUpdateSelected({
+                        tags: e.target.value
+                          .split(',')
+                          .map((t) => t.trim())
+                          .filter(Boolean),
+                      })
+                    }
+                    className="w-36 rounded border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] px-2 py-1 text-[11px] text-[#1C1B18] dark:text-[#ECEAE4]"
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* List of all annotations on this PDF */}
+            <div className="flex-1 overflow-y-auto studio-scroll divide-y divide-[#E5E3DC] dark:divide-[#2E2C28]">
+              {activeAnnotations.length === 0 ? (
+                <div className="p-6 text-center text-xs text-[#62605A] dark:text-[#9A968C] leading-relaxed">
+                  No marks yet. Choose Highlight, Ink, or Note in the toolbar and tap anywhere on a page.
+                </div>
+              ) : (
+                activeAnnotations.map((ann) => {
+                  const isSel = selectedAnnId === ann.id;
+                  const c = ANNOTATION_COLORS[ann.color] || ANNOTATION_COLORS.amber;
+                  return (
+                    <button
+                      key={ann.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedAnnId(ann.id);
+                        jumpToPage(ann.page);
+                      }}
+                      className={`w-full text-left px-4 py-3.5 transition-colors hover:bg-[#F8F7F4] dark:hover:bg-[#242320] ${
+                        isSel ? 'bg-[#F3F2EE] dark:bg-[#242320]' : ''
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-[#62605A] dark:text-[#9A968C]">
+                        <span className="inline-flex items-center gap-1.5 font-mono-tabular">
+                          <span className={`w-2 h-2 rounded-full ${c.dotClass}`} aria-hidden="true" />
+                          Page {ann.page} · {ann.type === 'ink' ? 'Ink' : ann.type === 'highlight' ? 'Highlight' : 'Note'}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-sm font-medium text-[#1C1B18] dark:text-[#ECEAE4] truncate">
+                        {ann.title || (ann.type === 'note' ? 'Untitled note' : ann.type === 'highlight' ? 'Highlighted region' : 'Freehand ink mark')}
+                      </p>
+                      {ann.content && (
+                        <p className="mt-0.5 text-xs text-[#62605A] dark:text-[#9A968C] line-clamp-2 leading-relaxed">
+                          {ann.content}
+                        </p>
+                      )}
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </aside>
+        )}
+      </div>
+
+      {/* Mobile Color Picker Popover (appears only on demand when tapping color dot) */}
+      {showMobileColors && (
+        <div
+          role="group"
+          aria-label="Choose mobile annotation color"
+          className="no-print sm:hidden fixed bottom-16 right-3 z-40 flex items-center gap-2.5 rounded-full border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] px-3.5 py-2 shadow-lg"
+        >
+          {COLOR_KEYS.map((key) => {
+            const color = ANNOTATION_COLORS[key];
+            const isSelected = activeColor === key;
+            return (
+              <button
+                key={key}
+                type="button"
+                aria-label={`Color ${color.label}`}
+                aria-pressed={isSelected}
+                onClick={() => {
+                  setActiveColor(key);
+                  setShowMobileColors(false);
+                }}
+                className={`w-6 h-6 rounded-full ${color.dotClass} ${
+                  isSelected ? 'ring-2 ring-offset-2 ring-[#1B5E63] dark:ring-[#5EB5BC]' : 'opacity-80'
+                }`}
+              />
+            );
+          })}
+        </div>
+      )}
+
+      {/* Mobile Bottom Thumb-Zone Tool Strip (56px height — keeps sticky chrome <= 15% of 844px) */}
+      <nav
+        aria-label="Mobile annotation tools"
+        className="no-print sm:hidden fixed bottom-0 left-0 right-0 z-30 h-14 pb-safe bg-white/95 dark:bg-[#1D1C1A]/95 backdrop-blur-md border-t border-[#E5E3DC] dark:border-[#2E2C28] grid grid-cols-6 items-center px-1"
+      >
+        {TOOL_ITEMS.map((item) => {
+          const Icon = item.icon;
+          const active = toolMode === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              aria-pressed={active}
+              onClick={() => {
+                setToolMode(item.id);
+                if (item.id === 'select' || item.id === 'eraser') setShowMobileColors(false);
+              }}
+              className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-lg transition-colors ${
+                active
+                  ? 'text-[#1B5E63] dark:text-[#5EB5BC] font-semibold'
+                  : 'text-[#62605A] dark:text-[#9A968C]'
+              }`}
+            >
+              <Icon className="w-4 h-4" aria-hidden="true" />
+              <span className="text-[10px] leading-none">{item.label}</span>
+            </button>
+          );
+        })}
+        <button
+          type="button"
+          aria-label="Choose annotation color"
+          aria-expanded={showMobileColors}
+          onClick={() => setShowMobileColors((s) => !s)}
+          className="min-h-[44px] flex flex-col items-center justify-center gap-1 rounded-lg text-[#62605A] dark:text-[#9A968C]"
+        >
+          <span
+            className={`w-4 h-4 rounded-full border border-[#1C1B18]/25 dark:border-white/30 ${ANNOTATION_COLORS[activeColor].dotClass}`}
+            aria-hidden="true"
+          />
+          <span className="text-[10px] leading-none">Color</span>
+        </button>
+      </nav>
+    </div>
+  );
+}

@@ -1,0 +1,757 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Moon, Sun, X } from 'lucide-react';
+import type {
+  AnnotationRecord,
+  PageTextEntry,
+  PdfDocumentMeta,
+  RemotePdfEntry,
+  SearchResult,
+  SyncConfig,
+} from './types';
+import {
+  clearSyncQueueItem,
+  deleteDocumentCompletely,
+  estimateStorage,
+  getDocumentBlob,
+  getSyncQueue,
+  listAllAnnotations,
+  listAllPageTexts,
+  listDocuments,
+  loadRememberedToken,
+  loadSyncConfig,
+  loadThemePreference,
+  persistRememberedToken,
+  persistSyncConfig,
+  persistThemePreference,
+  removeLocalPdfFile,
+  replaceDocAnnotations,
+  saveAnnotation,
+  saveDocument,
+  savePageTextsBatch,
+} from './services/storage';
+import {
+  downloadPdfFromRepo,
+  syncDocNotes,
+  uploadPdfToRepo,
+} from './services/github';
+import { getQuickPageCount } from './services/pdfEngine';
+import { generateSampleAtlas } from './services/samplePdf';
+import { useOnlineStatus } from './hooks/useOnlineStatus';
+import { generateId, hashFileQuick } from './utils/format';
+import { shouldBlockHeavyTransfer } from './utils/syncMerge';
+import { LibraryView } from './components/LibraryView';
+import { ReaderView } from './components/ReaderView';
+import { SearchModal } from './components/SearchModal';
+import { PrintExportModal } from './components/PrintExportModal';
+import { SyncSettingsModal } from './components/SyncSettingsModal';
+
+interface PendingConfirm {
+  title: string;
+  message: string;
+  confirmLabel: string;
+  onConfirm: () => Promise<void> | void;
+}
+
+export default function App() {
+  const { isOnline, connectionType, saveData } = useOnlineStatus();
+
+  const [booted, setBooted] = useState(false);
+  const [theme, setTheme] = useState<'light' | 'dark'>(loadThemePreference);
+  const [documents, setDocuments] = useState<PdfDocumentMeta[]>([]);
+  const [annotations, setAnnotations] = useState<AnnotationRecord[]>([]);
+  const [pageTexts, setPageTexts] = useState<PageTextEntry[]>([]);
+  const [pendingQueueIds, setPendingQueueIds] = useState<string[]>([]);
+  const [storageInfo, setStorageInfo] = useState({ usage: 0, quota: 0 });
+
+  const [activeDocId, setActiveDocId] = useState<string | null>(null);
+  const [activeBlob, setActiveBlob] = useState<Blob | null>(null);
+  const [jumpTarget, setJumpTarget] = useState<{ page: number; annotationId?: string | null } | null>(null);
+
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [syncOpen, setSyncOpen] = useState(false);
+  const [printDoc, setPrintDoc] = useState<PdfDocumentMeta | null>(null);
+  const [printBlob, setPrintBlob] = useState<Blob | null>(null);
+
+  const [syncConfig, setSyncConfig] = useState<SyncConfig>(loadSyncConfig);
+  const [token, setToken] = useState<string>(loadRememberedToken);
+  const [transferStatus, setTransferStatus] = useState<string | null>(null);
+  const [transferProgress, setTransferProgress] = useState<number | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const [confirmState, setConfirmState] = useState<PendingConfirm | null>(null);
+  const [lastDeleted, setLastDeleted] = useState<AnnotationRecord | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
+  }, []);
+
+  // Apply Tailwind v4 .dark class on <html>
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'dark') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    persistThemePreference(theme);
+  }, [theme]);
+
+  const refreshStorage = useCallback(async () => {
+    const est = await estimateStorage();
+    setStorageInfo(est);
+  }, []);
+
+  // Boot offline database & seed deterministic sample folio once
+  useEffect(() => {
+    let active = true;
+    async function init() {
+      let docs = await listDocuments();
+      if (docs.length === 0) {
+        const sample = await generateSampleAtlas();
+        await saveDocument(sample.meta, sample.blob);
+        for (const ann of sample.starterAnnotations) {
+          await saveAnnotation(ann, false);
+        }
+        docs = [sample.meta];
+      }
+      const [anns, texts, queue] = await Promise.all([
+        listAllAnnotations(false),
+        listAllPageTexts(),
+        getSyncQueue(),
+      ]);
+      if (!active) return;
+      setDocuments(docs);
+      setAnnotations(anns);
+      setPageTexts(texts);
+      setPendingQueueIds(queue.map((q) => q.docId));
+      setBooted(true);
+      refreshStorage();
+    }
+    init();
+    return () => {
+      active = false;
+    };
+  }, [refreshStorage]);
+
+  // Cmd/Ctrl+K global search shortcut
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSearchOpen(true);
+      }
+      if (e.key === 'Escape') {
+        setSearchOpen(false);
+        setConfirmState(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  // Open a document into the reader
+  const openDocument = useCallback(
+    async (docId: string, page?: number, annotationId?: string | null) => {
+      const meta = documents.find((d) => d.id === docId);
+      if (!meta) return;
+      const blob = meta.hasLocalFile ? (await getDocumentBlob(docId)) || null : null;
+      const updatedMeta: PdfDocumentMeta = { ...meta, lastOpenedAt: Date.now() };
+      await saveDocument(updatedMeta);
+      setDocuments((prev) =>
+        prev
+          .map((d) => (d.id === docId ? updatedMeta : d))
+          .sort((a, b) => (b.lastOpenedAt || 0) - (a.lastOpenedAt || 0))
+      );
+      setActiveBlob(blob);
+      setActiveDocId(docId);
+      setJumpTarget(page ? { page, annotationId } : null);
+    },
+    [documents]
+  );
+
+  // Import local PDFs of any size (including 400MB+ files streamed as Blobs into IndexedDB)
+  const handleImportFiles = useCallback(
+    async (fileList: FileList) => {
+      const files = Array.from(fileList).filter(
+        (f) => f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')
+      );
+      if (files.length === 0) {
+        showToast('Select one or more PDF files.');
+        return;
+      }
+
+      for (const file of files) {
+        try {
+          const sha = await hashFileQuick(file);
+          const pageCount = await getQuickPageCount(file);
+          const now = Date.now();
+          const meta: PdfDocumentMeta = {
+            id: `doc_${sha}`,
+            title: file.name.replace(/\.pdf$/i, '').replace(/[-_]+/g, ' ').trim() || file.name,
+            fileName: file.name,
+            sizeBytes: file.size,
+            pageCount,
+            lastPage: 1,
+            lastOpenedAt: now,
+            createdAt: now,
+            updatedAt: now,
+            sha256: sha,
+            hasLocalFile: true,
+            indexedPages: 0,
+          };
+          await saveDocument(meta, file);
+          setDocuments((prev) => {
+            const others = prev.filter((d) => d.id !== meta.id);
+            return [meta, ...others];
+          });
+          showToast(`Saved “${meta.title}” offline (${pageCount} pages).`);
+        } catch {
+          showToast(`Could not import “${file.name}”.`);
+        }
+      }
+      refreshStorage();
+    },
+    [showToast, refreshStorage]
+  );
+
+  // Save/update annotation & enqueue lightweight note sync
+  const handleSaveAnnotation = useCallback(
+    async (ann: AnnotationRecord) => {
+      await saveAnnotation(ann, true);
+      setAnnotations((prev) => {
+        const idx = prev.findIndex((a) => a.id === ann.id);
+        if (idx === -1) return [...prev, ann];
+        const next = [...prev];
+        next[idx] = ann;
+        return next;
+      });
+      setPendingQueueIds((prev) => (prev.includes(ann.docId) ? prev : [...prev, ann.docId]));
+    },
+    []
+  );
+
+  const handleDeleteAnnotation = useCallback(
+    async (id: string) => {
+      const target = annotations.find((a) => a.id === id);
+      if (!target) return;
+      const tombstone: AnnotationRecord = {
+        ...target,
+        deleted: true,
+        updatedAt: Date.now(),
+      };
+      setLastDeleted(target);
+      await saveAnnotation(tombstone, true);
+      setAnnotations((prev) => prev.filter((a) => a.id !== id));
+      setPendingQueueIds((prev) => (prev.includes(target.docId) ? prev : [...prev, target.docId]));
+      showToast('Removed annotation.');
+    },
+    [annotations, showToast]
+  );
+
+  const handleUndoDelete = useCallback(async () => {
+    if (!lastDeleted) return;
+    const restored: AnnotationRecord = { ...lastDeleted, deleted: false, updatedAt: Date.now() };
+    await saveAnnotation(restored, true);
+    setAnnotations((prev) => [...prev, restored]);
+    setLastDeleted(null);
+    showToast('Restored annotation.');
+  }, [lastDeleted, showToast]);
+
+  const handlePageChange = useCallback(
+    async (page: number) => {
+      if (!activeDocId) return;
+      setDocuments((prev) =>
+        prev.map((d) => (d.id === activeDocId && d.lastPage !== page ? { ...d, lastPage: page } : d))
+      );
+      const doc = documents.find((d) => d.id === activeDocId);
+      if (doc && doc.lastPage !== page) {
+        await saveDocument({ ...doc, lastPage: page, updatedAt: Date.now() });
+      }
+    },
+    [activeDocId, documents]
+  );
+
+  const handlePageTextsBatch = useCallback(
+    async (docId: string, entries: PageTextEntry[], lastPage: number) => {
+      await savePageTextsBatch(entries);
+      setPageTexts((prev) => {
+        const keySet = new Set(entries.map((e) => `${e.docId}::${e.page}`));
+        const kept = prev.filter((p) => !keySet.has(`${p.docId}::${p.page}`));
+        return [...kept, ...entries];
+      });
+      setDocuments((prev) => {
+        const next = prev.map((d) =>
+          d.id === docId && lastPage > d.indexedPages ? { ...d, indexedPages: lastPage } : d
+        );
+        const updated = next.find((d) => d.id === docId);
+        if (updated) saveDocument(updated);
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleJumpToSearchResult = useCallback(
+    (result: SearchResult) => {
+      if (activeDocId === result.docId) {
+        setJumpTarget({ page: result.page, annotationId: result.annotationId || null });
+      } else {
+        openDocument(result.docId, result.page, result.annotationId || null);
+      }
+    },
+    [activeDocId, openDocument]
+  );
+
+  const handleSaveConfig = useCallback((nextConfig: SyncConfig, nextToken: string) => {
+    setSyncConfig(nextConfig);
+    setToken(nextToken);
+    persistSyncConfig(nextConfig);
+    persistRememberedToken(nextToken, nextConfig.rememberToken);
+  }, []);
+
+  // Lightweight JSON-only sync for ALL notes & annotations (safe on mobile data!)
+  const handleSyncNotesAll = useCallback(async (): Promise<string> => {
+    if (!isOnline) throw new Error('You are currently offline. Notes stay queued until reconnected.');
+    if (!token.trim()) throw new Error('Add your GitHub Personal Access Token first.');
+    if (!syncConfig.githubOwner.trim() || !syncConfig.notesRepo.trim()) {
+      throw new Error('Configure your GitHub username and private Notes repo first.');
+    }
+
+    const allWithDeleted = await listAllAnnotations(true);
+    let syncedDocs = 0;
+    let pushedDocs = 0;
+
+    for (const doc of documents) {
+      const localDocAnns = allWithDeleted.filter((a) => a.docId === doc.id);
+      const res = await syncDocNotes({
+        token,
+        config: syncConfig,
+        doc,
+        localAnnotations: localDocAnns,
+      });
+      await replaceDocAnnotations(doc.id, res.merged);
+      await clearSyncQueueItem(doc.id);
+      const updatedDoc: PdfDocumentMeta = { ...doc, notesSyncedAt: res.syncedAt };
+      await saveDocument(updatedDoc);
+      syncedDocs++;
+      if (res.pushed) pushedDocs++;
+    }
+
+    const [freshDocs, freshAnns, freshQueue] = await Promise.all([
+      listDocuments(),
+      listAllAnnotations(false),
+      getSyncQueue(),
+    ]);
+    const now = Date.now();
+    const nextCfg = { ...syncConfig, lastSyncedAt: now };
+    setSyncConfig(nextCfg);
+    persistSyncConfig(nextCfg);
+    setDocuments(freshDocs);
+    setAnnotations(freshAnns);
+    setPendingQueueIds(freshQueue.map((q) => q.docId));
+    const msg = `Synced notes for ${syncedDocs} book${syncedDocs === 1 ? '' : 's'} (${pushedDocs} updated on GitHub).`;
+    showToast(msg);
+    return msg;
+  }, [isOnline, token, syncConfig, documents, showToast]);
+
+  const handleUploadPdf = useCallback(
+    async (doc: PdfDocumentMeta, overrideCellular: boolean) => {
+      const guard = shouldBlockHeavyTransfer({
+        isOnline,
+        pausePdfOnCellular: syncConfig.pausePdfOnCellular,
+        connectionType,
+        saveData,
+        userOverride: overrideCellular,
+      });
+      if (guard.blocked) {
+        showToast(guard.reason || 'Transfer paused.');
+        return;
+      }
+      const blob = await getDocumentBlob(doc.id);
+      if (!blob) {
+        showToast('Local PDF file missing.');
+        return;
+      }
+      try {
+        setTransferStatus(`Uploading ${doc.title}…`);
+        setTransferProgress(5);
+        const res = await uploadPdfToRepo({
+          token,
+          config: syncConfig,
+          doc,
+          blob,
+          onProgress: (pct, msg) => {
+            setTransferProgress(pct);
+            setTransferStatus(msg);
+          },
+        });
+        const updated: PdfDocumentMeta = {
+          ...doc,
+          hasRemotePdf: true,
+          remoteChunked: res.isChunked,
+          remoteChunkCount: res.chunkCount,
+          remotePath: res.remotePath,
+          updatedAt: Date.now(),
+        };
+        await saveDocument(updated);
+        setDocuments((prev) => prev.map((d) => (d.id === doc.id ? updated : d)));
+        showToast(`Uploaded “${doc.title}” to private PDF repo.`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'PDF upload failed.');
+      } finally {
+        setTransferStatus(null);
+        setTransferProgress(null);
+      }
+    },
+    [isOnline, syncConfig, connectionType, saveData, token, showToast]
+  );
+
+  const handleDownloadPdf = useCallback(
+    async (entry: RemotePdfEntry, overrideCellular: boolean) => {
+      const guard = shouldBlockHeavyTransfer({
+        isOnline,
+        pausePdfOnCellular: syncConfig.pausePdfOnCellular,
+        connectionType,
+        saveData,
+        userOverride: overrideCellular,
+      });
+      if (guard.blocked) {
+        showToast(guard.reason || 'Transfer paused.');
+        return;
+      }
+      try {
+        setTransferStatus(`Downloading ${entry.title}…`);
+        setTransferProgress(5);
+        const blob = await downloadPdfFromRepo({
+          token,
+          config: syncConfig,
+          entry,
+          onProgress: (pct, msg) => {
+            setTransferProgress(pct);
+            setTransferStatus(msg);
+          },
+        });
+        const pageCount = await getQuickPageCount(blob);
+        const now = Date.now();
+        const existing = documents.find((d) => d.id === entry.id || d.fileName === entry.name);
+        const meta: PdfDocumentMeta = existing
+          ? {
+              ...existing,
+              sizeBytes: blob.size,
+              pageCount,
+              hasLocalFile: true,
+              hasRemotePdf: true,
+              remoteChunked: entry.isChunked,
+              remoteChunkCount: entry.chunkCount,
+              remotePath: entry.path,
+              updatedAt: now,
+            }
+          : {
+              id: entry.id || generateId('doc'),
+              title: entry.title,
+              fileName: entry.name,
+              sizeBytes: blob.size,
+              pageCount,
+              lastPage: 1,
+              lastOpenedAt: now,
+              createdAt: now,
+              updatedAt: now,
+              hasLocalFile: true,
+              hasRemotePdf: true,
+              remoteChunked: entry.isChunked,
+              remoteChunkCount: entry.chunkCount,
+              remotePath: entry.path,
+              indexedPages: 0,
+            };
+        await saveDocument(meta, blob);
+        setDocuments((prev) => {
+          const rest = prev.filter((d) => d.id !== meta.id);
+          return [meta, ...rest];
+        });
+        if (activeDocId === meta.id) {
+          setActiveBlob(blob);
+        }
+        refreshStorage();
+        showToast(`Saved “${meta.title}” offline.`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'PDF download failed.');
+      } finally {
+        setTransferStatus(null);
+        setTransferProgress(null);
+      }
+    },
+    [isOnline, syncConfig, connectionType, saveData, token, documents, activeDocId, refreshStorage, showToast]
+  );
+
+  const openPrintForDoc = useCallback(async (doc: PdfDocumentMeta) => {
+    const blob = doc.id === activeDocId && activeBlob ? activeBlob : (await getDocumentBlob(doc.id)) || null;
+    setPrintDoc(doc);
+    setPrintBlob(blob);
+  }, [activeDocId, activeBlob]);
+
+  const confirmRemoveLocal = (doc: PdfDocumentMeta) => {
+    setConfirmState({
+      title: 'Free device storage?',
+      message: `Remove the local PDF file for “${doc.title}” from this device? Your annotations and notes stay saved and synced.`,
+      confirmLabel: 'Remove PDF file',
+      onConfirm: async () => {
+        await removeLocalPdfFile(doc.id);
+        setDocuments((prev) => prev.map((d) => (d.id === doc.id ? { ...d, hasLocalFile: false } : d)));
+        if (activeDocId === doc.id) setActiveBlob(null);
+        refreshStorage();
+        setConfirmState(null);
+        showToast('Freed local PDF storage.');
+      },
+    });
+  };
+
+  const confirmDeleteDoc = (doc: PdfDocumentMeta) => {
+    setConfirmState({
+      title: 'Delete document?',
+      message: `Delete “${doc.title}” and all its local notes and highlights from this device?`,
+      confirmLabel: 'Delete',
+      onConfirm: async () => {
+        await deleteDocumentCompletely(doc.id);
+        setDocuments((prev) => prev.filter((d) => d.id !== doc.id));
+        setAnnotations((prev) => prev.filter((a) => a.docId !== doc.id));
+        setPageTexts((prev) => prev.filter((p) => p.docId !== doc.id));
+        setPendingQueueIds((prev) => prev.filter((id) => id !== doc.id));
+        if (activeDocId === doc.id) {
+          setActiveDocId(null);
+          setActiveBlob(null);
+        }
+        refreshStorage();
+        setConfirmState(null);
+        showToast('Deleted document.');
+      },
+    });
+  };
+
+  const activeDoc = activeDocId ? documents.find((d) => d.id === activeDocId) || null : null;
+
+  if (!booted) {
+    return (
+      <div className="h-full flex items-center justify-center bg-[#F8F7F4] dark:bg-[#141413] text-sm text-[#62605A] dark:text-[#9A968C]">
+        Loading offline library…
+      </div>
+    );
+  }
+
+  return (
+    <div className="h-full flex flex-col bg-[#F8F7F4] dark:bg-[#141413] text-[#1C1B18] dark:text-[#ECEAE4]">
+      {/* Top Bar Contract (Library view) */}
+      {!activeDoc && (
+        <header className="no-print shrink-0 h-16 px-4 sm:px-8 border-b border-[#E5E3DC] dark:border-[#2E2C28] bg-[#F8F7F4]/95 dark:bg-[#141413]/95 backdrop-blur-md flex items-center justify-between gap-8">
+          {/* Zone 1: Single text wordmark */}
+          <a
+            href="#library"
+            onClick={(e) => {
+              e.preventDefault();
+              setActiveDocId(null);
+            }}
+            className="font-display text-xl font-semibold tracking-tight text-[#1C1B18] dark:text-[#ECEAE4] whitespace-nowrap shrink-0"
+          >
+            FolioSync
+          </a>
+
+          {/* Zone 2: Clean single-line text nav links */}
+          <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-[#62605A] dark:text-[#9A968C]">
+            <button
+              type="button"
+              onClick={() => setActiveDocId(null)}
+              className="hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] transition-colors whitespace-nowrap shrink-0"
+            >
+              Library
+            </button>
+            <button
+              type="button"
+              onClick={() => setSearchOpen(true)}
+              className="hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] transition-colors whitespace-nowrap shrink-0"
+            >
+              Search
+            </button>
+            <button
+              type="button"
+              onClick={() => setSyncOpen(true)}
+              className="hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] transition-colors whitespace-nowrap shrink-0"
+            >
+              GitHub Sync
+            </button>
+            <button
+              type="button"
+              onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+              aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+              className="inline-flex items-center gap-1.5 hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] transition-colors whitespace-nowrap shrink-0"
+            >
+              {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+              {theme === 'dark' ? 'Light' : 'Dark'}
+            </button>
+          </nav>
+
+          {/* Zone 3: 1 primary action */}
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+              aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+              className="md:hidden p-2 rounded-lg text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4]"
+            >
+              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+            <button
+              type="button"
+              onClick={() => setSyncOpen(true)}
+              className="rounded-lg bg-[#1C1B18] dark:bg-[#ECEAE4] text-white dark:text-[#141413] px-4 py-2 text-xs font-medium hover:opacity-90 transition-opacity whitespace-nowrap shrink-0 min-h-[40px]"
+            >
+              {token ? 'Sync Notes' : 'Connect GitHub'}
+            </button>
+          </div>
+        </header>
+      )}
+
+      {/* Main Content */}
+      {activeDoc ? (
+        <ReaderView
+          doc={activeDoc}
+          blob={activeBlob}
+          annotations={annotations}
+          initialPage={jumpTarget?.page}
+          initialAnnotationId={jumpTarget?.annotationId}
+          onBack={() => {
+            setActiveDocId(null);
+            setActiveBlob(null);
+            setJumpTarget(null);
+          }}
+          onPageChange={handlePageChange}
+          onSaveAnnotation={handleSaveAnnotation}
+          onDeleteAnnotation={handleDeleteAnnotation}
+          onUndoLastDelete={handleUndoDelete}
+          canUndo={Boolean(lastDeleted)}
+          onPageTextsBatch={handlePageTextsBatch}
+          onOpenSearch={() => setSearchOpen(true)}
+          onOpenPrint={() => openPrintForDoc(activeDoc)}
+          onDownloadRemotePdf={() => setSyncOpen(true)}
+        />
+      ) : (
+        <LibraryView
+          documents={documents}
+          annotations={annotations}
+          storageUsage={storageInfo.usage}
+          storageQuota={storageInfo.quota}
+          pendingSyncCount={pendingQueueIds.length}
+          isOnline={isOnline}
+          isCellular={connectionType === 'cellular' || saveData}
+          hasToken={Boolean(token)}
+          onOpenDoc={(id) => openDocument(id)}
+          onImportFiles={handleImportFiles}
+          onDeleteDoc={confirmDeleteDoc}
+          onRemoveLocalFile={confirmRemoveLocal}
+          onOpenSearch={() => setSearchOpen(true)}
+          onOpenSync={() => setSyncOpen(true)}
+          onPrintDoc={openPrintForDoc}
+        />
+      )}
+
+      {/* Modals */}
+      <SearchModal
+        open={searchOpen}
+        documents={documents}
+        annotations={annotations}
+        pageTexts={pageTexts}
+        activeDocId={activeDocId}
+        onClose={() => setSearchOpen(false)}
+        onJumpToResult={handleJumpToSearchResult}
+      />
+
+      <PrintExportModal
+        open={Boolean(printDoc)}
+        doc={printDoc}
+        blob={printBlob}
+        annotations={annotations}
+        onClose={() => {
+          setPrintDoc(null);
+          setPrintBlob(null);
+        }}
+      />
+
+      <SyncSettingsModal
+        open={syncOpen}
+        config={syncConfig}
+        token={token}
+        documents={documents}
+        pendingCount={pendingQueueIds.length}
+        isOnline={isOnline}
+        connectionType={connectionType}
+        saveData={saveData}
+        onClose={() => setSyncOpen(false)}
+        onSaveConfig={handleSaveConfig}
+        onSyncNotesAll={handleSyncNotesAll}
+        onUploadPdf={handleUploadPdf}
+        onDownloadPdf={handleDownloadPdf}
+        transferStatus={transferStatus}
+        transferProgress={transferProgress}
+      />
+
+      {/* Confirm Dialog (no window.confirm) */}
+      {confirmState && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+          onClick={() => setConfirmState(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="w-full max-w-sm rounded-2xl border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] p-6 space-y-4 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <h2 className="font-display text-lg font-semibold text-[#1C1B18] dark:text-[#ECEAE4]">
+                {confirmState.title}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setConfirmState(null)}
+                aria-label="Cancel dialog"
+                className="p-1 text-[#62605A] dark:text-[#9A968C]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-sm text-[#62605A] dark:text-[#9A968C] leading-relaxed">
+              {confirmState.message}
+            </p>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setConfirmState(null)}
+                className="rounded-lg border border-[#E5E3DC] dark:border-[#2E2C28] px-3.5 py-2 text-xs font-medium text-[#1C1B18] dark:text-[#ECEAE4]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={confirmState.onConfirm}
+                className="rounded-lg bg-[#B9382C] hover:bg-[#992C22] text-white px-3.5 py-2 text-xs font-medium"
+              >
+                {confirmState.confirmLabel}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Quiet Toast Notification */}
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="no-print fixed bottom-18 sm:bottom-5 left-1/2 -translate-x-1/2 z-50 rounded-lg bg-[#1C1B18] dark:bg-[#ECEAE4] text-white dark:text-[#141413] px-4 py-2 text-xs font-medium shadow-md max-w-[92vw] text-center"
+        >
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}

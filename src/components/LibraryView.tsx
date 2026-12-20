@@ -1,0 +1,323 @@
+import { useRef } from 'react';
+import {
+  BookOpen,
+  CloudOff,
+  FilePlus2,
+  HardDrive,
+  Printer,
+  Search,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import type { AnnotationRecord, PdfDocumentMeta } from '../types';
+import { formatBytes, formatRelativeTime } from '../utils/format';
+import { PWAInstallButton } from './PWAInstallButton';
+
+interface LibraryViewProps {
+  documents: PdfDocumentMeta[];
+  annotations: AnnotationRecord[];
+  storageUsage: number;
+  storageQuota: number;
+  pendingSyncCount: number;
+  isOnline: boolean;
+  isCellular: boolean;
+  hasToken: boolean;
+  onOpenDoc: (docId: string) => void;
+  onImportFiles: (files: FileList) => void;
+  onDeleteDoc: (doc: PdfDocumentMeta) => void;
+  onRemoveLocalFile: (doc: PdfDocumentMeta) => void;
+  onOpenSearch: () => void;
+  onOpenSync: () => void;
+  onPrintDoc: (doc: PdfDocumentMeta) => void;
+}
+
+export function LibraryView({
+  documents,
+  annotations,
+  storageUsage,
+  storageQuota,
+  pendingSyncCount,
+  isOnline,
+  isCellular,
+  hasToken,
+  onOpenDoc,
+  onImportFiles,
+  onDeleteDoc,
+  onRemoveLocalFile,
+  onOpenSearch,
+  onOpenSync,
+  onPrintDoc,
+}: LibraryViewProps) {
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const noteCountByDoc = new Map<string, number>();
+  const highlightCountByDoc = new Map<string, number>();
+  for (const ann of annotations) {
+    if (ann.deleted) continue;
+    if (ann.type === 'note') {
+      noteCountByDoc.set(ann.docId, (noteCountByDoc.get(ann.docId) || 0) + 1);
+    } else if (ann.type === 'highlight' || ann.type === 'ink') {
+      highlightCountByDoc.set(ann.docId, (highlightCountByDoc.get(ann.docId) || 0) + 1);
+    }
+  }
+
+  const totalNotes = annotations.filter((a) => !a.deleted && a.type === 'note').length;
+  const totalMarks = annotations.filter((a) => !a.deleted && a.type !== 'note').length;
+
+  return (
+    <main className="flex-1 overflow-y-auto studio-scroll">
+      <div className="max-w-6xl mx-auto px-4 sm:px-8 py-8 sm:py-12 pb-24">
+        {/* Hero Header */}
+        <div className="flex flex-col md:flex-row md:items-end justify-between gap-6 pb-8 border-b border-[#E5E3DC] dark:border-[#2E2C28]">
+          <div className="space-y-3 max-w-2xl">
+            <h1
+              className="font-display text-3xl sm:text-4xl font-semibold tracking-tight text-[#1C1B18] dark:text-[#ECEAE4]"
+              style={{ textWrap: 'balance' }}
+            >
+              Quiet reading desk for heavy PDFs and lasting notes.
+            </h1>
+            <p className="text-sm sm:text-base text-[#62605A] dark:text-[#9A968C] leading-relaxed">
+              Annotate photo-based scans, search every note and page offline, export printed ranges, and sync lightweight notes to your private GitHub repository without touching mobile data for large books.
+            </p>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#62605A] dark:text-[#9A968C] tabular-nums pt-1">
+              <span>{documents.length} document{documents.length === 1 ? '' : 's'}</span>
+              <span aria-hidden="true">·</span>
+              <span>{totalNotes} note{totalNotes === 1 ? '' : 's'}</span>
+              <span aria-hidden="true">·</span>
+              <span>{totalMarks} mark{totalMarks === 1 ? '' : 's'}</span>
+              <span aria-hidden="true">·</span>
+              <span>{formatBytes(storageUsage)} local</span>
+              {pendingSyncCount > 0 && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    onClick={onOpenSync}
+                    className="text-[#1B5E63] dark:text-[#5EB5BC] underline underline-offset-2 font-medium"
+                  >
+                    {pendingSyncCount} pending note sync
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 shrink-0">
+            <PWAInstallButton />
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="application/pdf,.pdf"
+              multiple
+              aria-label="Import PDF files"
+              className="sr-only"
+              onChange={(e) => {
+                if (e.target.files && e.target.files.length > 0) {
+                  onImportFiles(e.target.files);
+                  e.target.value = '';
+                }
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="inline-flex items-center gap-2 rounded-lg bg-[#1B5E63] hover:bg-[#14494D] text-white px-4 py-2.5 text-sm font-medium transition-colors whitespace-nowrap shrink-0 min-h-[44px]"
+            >
+              <FilePlus2 className="w-4 h-4" aria-hidden="true" />
+              Import PDF
+            </button>
+          </div>
+        </div>
+
+        {/* Utility row: Instant search + Connectivity note */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 py-6">
+          <button
+            type="button"
+            onClick={onOpenSearch}
+            className="w-full sm:max-w-md flex items-center justify-between gap-3 rounded-lg border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] px-3.5 py-2.5 text-sm text-[#62605A] dark:text-[#9A968C] hover:border-[#1B5E63] dark:hover:border-[#5EB5BC] transition-colors min-h-[44px]"
+          >
+            <span className="flex items-center gap-2.5 truncate">
+              <Search className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span className="truncate">Search all notes and indexed PDF pages…</span>
+            </span>
+            <kbd className="hidden sm:inline font-mono-tabular text-[11px] text-[#62605A] dark:text-[#9A968C] px-1.5 py-0.5 border border-[#E5E3DC] dark:border-[#2E2C28] rounded">
+              ⌘K
+            </kbd>
+          </button>
+
+          <div className="flex items-center gap-2 text-xs text-[#62605A] dark:text-[#9A968C]">
+            {!isOnline ? (
+              <span className="inline-flex items-center gap-1.5 text-[#9A5B13] dark:text-[#E5B567]">
+                <CloudOff className="w-3.5 h-3.5" aria-hidden="true" />
+                Offline — all local books & notes ready
+              </span>
+            ) : isCellular ? (
+              <span>Mobile data mode — heavy PDF transfers paused</span>
+            ) : !hasToken ? (
+              <button
+                type="button"
+                onClick={onOpenSync}
+                className="inline-flex items-center gap-1.5 hover:text-[#1B5E63] dark:hover:text-[#5EB5BC] underline underline-offset-2"
+              >
+                Connect GitHub token to sync across Android & browser
+              </button>
+            ) : (
+              <span>Notes-only sync active</span>
+            )}
+          </div>
+        </div>
+
+        {/* Document Shelf */}
+        {documents.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-[#D6D3CB] dark:border-[#3A3833] bg-white/60 dark:bg-[#1D1C1A]/60 py-16 px-6 text-center">
+            <BookOpen className="w-8 h-8 mx-auto text-[#62605A] dark:text-[#9A968C]" aria-hidden="true" />
+            <h2 className="font-display text-xl font-semibold text-[#1C1B18] dark:text-[#ECEAE4] mt-4">
+              Your library is empty
+            </h2>
+            <p className="mt-2 text-sm text-[#62605A] dark:text-[#9A968C] max-w-md mx-auto">
+              Import any PDF from this device—including large 400 MB+ scanned books—or pull documents from your private GitHub repository.
+            </p>
+            <div className="mt-6 flex items-center justify-center gap-3">
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex items-center gap-2 rounded-lg bg-[#1B5E63] hover:bg-[#14494D] text-white px-4 py-2.5 text-sm font-medium transition-colors"
+              >
+                <Upload className="w-4 h-4" aria-hidden="true" />
+                Import PDF
+              </button>
+              <button
+                type="button"
+                onClick={onOpenSync}
+                className="inline-flex items-center gap-2 rounded-lg border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] px-4 py-2.5 text-sm font-medium text-[#1C1B18] dark:text-[#ECEAE4] hover:border-[#1B5E63] transition-colors"
+              >
+                Configure GitHub
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="divide-y divide-[#E5E3DC] dark:divide-[#2E2C28] border-y border-[#E5E3DC] dark:border-[#2E2C28]">
+            {documents.map((doc) => {
+              const notes = noteCountByDoc.get(doc.id) || 0;
+              const marks = highlightCountByDoc.get(doc.id) || 0;
+              const indexPct =
+                doc.pageCount > 0 ? Math.min(100, Math.round((doc.indexedPages / doc.pageCount) * 100)) : 0;
+
+              return (
+                <article
+                  key={doc.id}
+                  className="group py-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:bg-white/70 dark:hover:bg-[#1D1C1A]/70 -mx-3 px-3 rounded-lg transition-colors"
+                >
+                  <button
+                    type="button"
+                    onClick={() => onOpenDoc(doc.id)}
+                    className="flex items-start gap-4 text-left flex-1 min-w-0"
+                  >
+                    {/* Minimalist typographic folio spine cover */}
+                    <div
+                      aria-hidden="true"
+                      className="w-12 h-16 shrink-0 rounded-md border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#242320] flex flex-col justify-between p-1.5"
+                    >
+                      <span className="block h-1 w-6 rounded-full bg-[#1B5E63]/70 dark:bg-[#5EB5BC]/70" />
+                      <div className="space-y-1">
+                        <span className="block h-1 w-full rounded-full bg-[#E5E3DC] dark:bg-[#3A3833]" />
+                        <span className="block h-1 w-4/5 rounded-full bg-[#F2C94C]/85" />
+                      </div>
+                      <span className="font-mono-tabular text-[9px] text-[#62605A] dark:text-[#9A968C]">
+                        {doc.pageCount}p
+                      </span>
+                    </div>
+
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <h2 className="font-display text-lg font-semibold text-[#1C1B18] dark:text-[#ECEAE4] group-hover:text-[#1B5E63] dark:group-hover:text-[#5EB5BC] transition-colors truncate">
+                        {doc.title}
+                      </h2>
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-[#62605A] dark:text-[#9A968C] tabular-nums">
+                        <span>{doc.pageCount} page{doc.pageCount === 1 ? '' : 's'}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{formatBytes(doc.sizeBytes)}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{notes} note{notes === 1 ? '' : 's'}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{marks} mark{marks === 1 ? '' : 's'}</span>
+                        {doc.lastPage > 1 && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>Page {doc.lastPage}</span>
+                          </>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-[#62605A] dark:text-[#9A968C]">
+                        <span>{doc.hasLocalFile ? 'Saved offline' : 'Notes only on device'}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          {doc.indexedPages >= doc.pageCount && doc.pageCount > 0
+                            ? 'Search indexed'
+                            : `Indexed ${indexPct}%`}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          {doc.notesSyncedAt ? `Synced ${formatRelativeTime(doc.notesSyncedAt)}` : 'Local only'}
+                        </span>
+                      </div>
+                    </div>
+                  </button>
+
+                  <div className="flex items-center gap-2 shrink-0 sm:pl-4">
+                    <button
+                      type="button"
+                      onClick={() => onOpenDoc(doc.id)}
+                      className="rounded-lg border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] px-3.5 py-2 text-xs font-medium text-[#1C1B18] dark:text-[#ECEAE4] hover:border-[#1B5E63] dark:hover:border-[#5EB5BC] transition-colors whitespace-nowrap min-h-[40px]"
+                    >
+                      Open
+                    </button>
+                    {doc.hasLocalFile && (
+                      <button
+                        type="button"
+                        onClick={() => onPrintDoc(doc)}
+                        aria-label={`Print or export pages from ${doc.title}`}
+                        className="p-2.5 rounded-lg text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] hover:bg-black/5 dark:hover:bg-white/5 transition-colors min-h-[40px] min-w-[40px] flex items-center justify-center"
+                      >
+                        <Printer className="w-4 h-4" />
+                      </button>
+                    )}
+                    {doc.hasLocalFile && !doc.isSample && (
+                      <button
+                        type="button"
+                        onClick={() => onRemoveLocalFile(doc)}
+                        aria-label={`Free device space by removing PDF file for ${doc.title}`}
+                        title="Free local PDF space (keeps notes)"
+                        className="p-2.5 rounded-lg text-[#62605A] dark:text-[#9A968C] hover:text-[#9A5B13] dark:hover:text-[#E5B567] hover:bg-black/5 dark:hover:bg-white/5 transition-colors min-h-[40px] min-w-[40px] flex items-center justify-center"
+                      >
+                        <HardDrive className="w-4 h-4" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onDeleteDoc(doc)}
+                      aria-label={`Delete ${doc.title}`}
+                      className="p-2.5 rounded-lg text-[#62605A] dark:text-[#9A968C] hover:text-[#B9382C] dark:hover:text-[#F08A80] hover:bg-black/5 dark:hover:bg-white/5 transition-colors min-h-[40px] min-w-[40px] flex items-center justify-center"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Quiet offline storage footnote */}
+        <footer className="mt-10 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-[#62605A] dark:text-[#9A968C]">
+          <div className="tabular-nums">
+            Offline storage: {formatBytes(storageUsage)}
+            {storageQuota > 0 ? ` of ${formatBytes(storageQuota)} available` : ''}
+          </div>
+          <div>
+            Heavy PDFs stay local on Android unless explicitly uploaded or downloaded.
+          </div>
+        </footer>
+      </div>
+    </main>
+  );
+}
