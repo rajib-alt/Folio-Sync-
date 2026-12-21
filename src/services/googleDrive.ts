@@ -109,7 +109,7 @@ export async function findOrCreateFolioSyncFolder(
 
   const query = encodeURIComponent(buildFolderSearchQuery(DRIVE_FOLDER_NAME));
   const searchRes = await fetch(
-    `${DRIVE_API}/files?q=${query}&fields=files(id,name)&pageSize=5`,
+    `${DRIVE_API}/files?q=${query}&fields=files(id,name,modifiedTime)&orderBy=modifiedTime%20desc&pageSize=10`,
     { headers: { Authorization: `Bearer ${token}` } }
   );
   await assertOk(searchRes, 'Could not search Google Drive folders');
@@ -182,18 +182,35 @@ export async function listDrivePdfs(
   folderId?: string
 ): Promise<DrivePdfFile[]> {
   const query = encodeURIComponent(buildPdfListQuery(folderId));
-  const fields = encodeURIComponent('files(id,name,size,modifiedTime,mimeType,appProperties)');
-  const res = await fetch(
-    `${DRIVE_API}/files?q=${query}&fields=${fields}&orderBy=modifiedTime%20desc&pageSize=100`,
-    { headers: { Authorization: `Bearer ${token}` } }
+  const fields = encodeURIComponent(
+    'nextPageToken,files(id,name,size,modifiedTime,mimeType,appProperties,capabilities(canDelete,canEdit))'
   );
-  await assertOk(res, 'Could not list PDFs from Google Drive');
-  const data = (await res.json()) as { files?: Array<Record<string, unknown>> };
   const mapped: DrivePdfFile[] = [];
-  for (const item of data.files || []) {
-    const file = mapRawDriveFile(item);
-    if (file) mapped.push(file);
-  }
+  let pageToken = '';
+
+  do {
+    const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
+    const res = await fetch(
+      `${DRIVE_API}/files?q=${query}&fields=${fields}&orderBy=modifiedTime%20desc&pageSize=100${tokenParam}`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    await assertOk(res, 'Could not list PDFs from Google Drive');
+    const data = (await res.json()) as {
+      nextPageToken?: string;
+      files?: Array<Record<string, unknown>>;
+    };
+    for (const item of data.files || []) {
+      const file = mapRawDriveFile(item);
+      if (!file) continue;
+      const isPdf =
+        file.mimeType === DRIVE_PDF_MIME ||
+        file.mimeType === 'application/x-pdf' ||
+        file.name.toLowerCase().endsWith('.pdf');
+      if (isPdf) mapped.push(file);
+    }
+    pageToken = data.nextPageToken || '';
+  } while (pageToken);
+
   return mapped;
 }
 
@@ -543,5 +560,10 @@ export async function deleteDrivePdf(token: string, fileId: string): Promise<voi
     headers: { Authorization: `Bearer ${token}` },
   });
   if (res.status === 204 || res.ok) return;
+  if (res.status === 403) {
+    throw new Error(
+      'This PDF was added directly in Google Drive. Remove it from Google Drive to delete it there.'
+    );
+  }
   await assertOk(res, 'Could not delete file from Google Drive');
 }

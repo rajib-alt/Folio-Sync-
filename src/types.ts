@@ -150,6 +150,8 @@ export interface DrivePdfFile {
   appDocId?: string;
   pageCount?: number;
   mimeType: string;
+  canDelete?: boolean;
+  canEdit?: boolean;
 }
 
 export interface DriveNoteFile {

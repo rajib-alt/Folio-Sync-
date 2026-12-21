@@ -500,7 +500,7 @@ export function SyncSettingsModal({
                       </div>
                     ) : !driveFiles || driveFiles.length === 0 ? (
                       <p className="text-xs text-[#62605A] dark:text-[#9A968C] py-2">
-                        No PDFs uploaded to Google Drive yet. Upload a local book above to access and cache it across Android and desktop.
+                        No PDFs found in {DRIVE_FOLDER_NAME}/ yet. Move PDFs directly into that folder in Google Drive—or upload a local book above—and click Refresh.
                       </p>
                     ) : (
                       <div className="divide-y divide-[#E5E3DC] dark:divide-[#2E2C28] border-y border-[#E5E3DC] dark:border-[#2E2C28]">
@@ -533,15 +533,17 @@ export function SyncSettingsModal({
                                   <CloudDownload className="w-3.5 h-3.5" aria-hidden="true" />
                                   {cachedDoc ? 'Re-cache' : 'Cache offline'}
                                 </button>
-                                <button
-                                  type="button"
-                                  disabled={!isOnline || Boolean(transferStatus)}
-                                  onClick={() => onDriveDeletePdf(file)}
-                                  aria-label={`Delete ${file.title} from Google Drive`}
-                                  className="p-1.5 rounded-lg text-[#62605A] dark:text-[#9A968C] hover:text-[#B9382C] dark:hover:text-[#F08A80] disabled:opacity-40"
-                                >
-                                  <Trash2 className="w-4 h-4" />
-                                </button>
+                                {file.canDelete !== false && (
+                                  <button
+                                    type="button"
+                                    disabled={!isOnline || Boolean(transferStatus)}
+                                    onClick={() => onDriveDeletePdf(file)}
+                                    aria-label={`Delete ${file.title} from Google Drive`}
+                                    className="p-1.5 rounded-lg text-[#62605A] dark:text-[#9A968C] hover:text-[#B9382C] dark:hover:text-[#F08A80] disabled:opacity-40"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                )}
                               </div>
                             </div>
                           );
@@ -553,7 +555,7 @@ export function SyncSettingsModal({
               )}
 
               <p className="text-[11px] text-[#62605A] dark:text-[#9A968C] leading-relaxed">
-                Tip: Books are stored strictly in Google Drive ({DRIVE_FOLDER_NAME}/), never on GitHub. If signing in from a custom GitHub Pages domain shows an unauthorized domain notice, add that domain under Firebase Authentication authorized domains.
+                Tip: PDFs moved directly into Google Drive → {DRIVE_FOLDER_NAME}/ appear automatically in your Library. Files you add directly in Google Drive stay read-only in FolioSync—manage or delete those inside Google Drive.
               </p>
             </div>
           )}

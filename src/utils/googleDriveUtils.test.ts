@@ -17,6 +17,7 @@ import {
   mapRawDriveFile,
   mapRawDriveNoteFile,
   mergeBookmarkSets,
+  mergeDrivePdfsIntoLibrary,
   parseDriveNoteSidecar,
   parseDriveQuota,
   parseResumableRangeEnd,
@@ -40,9 +41,12 @@ test('buildFolderSearchQuery and buildPdfListQuery build safe queries', () => {
   );
   assert.equal(
     buildPdfListQuery('abc123'),
-    "'abc123' in parents and mimeType = 'application/pdf' and trashed = false"
+    "'abc123' in parents and (mimeType = 'application/pdf' or mimeType = 'application/x-pdf' or (name contains '.pdf' and mimeType != 'application/vnd.google-apps.folder')) and trashed = false"
   );
-  assert.equal(buildPdfListQuery(), "mimeType = 'application/pdf' and trashed = false");
+  assert.equal(
+    buildPdfListQuery(),
+    "(mimeType = 'application/pdf' or mimeType = 'application/x-pdf' or (name contains '.pdf' and mimeType != 'application/vnd.google-apps.folder')) and trashed = false"
+  );
 });
 
 test('sanitizeDriveFileName strips paths and unsafe characters', () => {
@@ -245,4 +249,73 @@ test('computeDriveSyncSummary aggregates live Drive PDF and notes/ folder sizes'
   assert.equal(fallback.totalStoredBytes, 2048);
   assert.equal(fallback.syncedPdfFiles, 1);
   assert.equal(fallback.syncedNoteFiles, 1);
+});
+
+test('mapRawDriveFile maps optional capabilities flags', () => {
+  const mapped = mapRawDriveFile({
+    id: 'moved_1',
+    name: 'Magic Math.pdf',
+    size: '12345',
+    mimeType: 'application/pdf',
+    capabilities: { canDelete: false, canEdit: false },
+  });
+  assert.equal(mapped?.canDelete, false);
+  assert.equal(mapped?.canEdit, false);
+});
+
+test('mergeDrivePdfsIntoLibrary adds moved PDFs and links matching local books non-destructively', () => {
+  const existing: PdfDocumentMeta[] = [
+    {
+      id: 'local_1',
+      title: 'Bangla Grammar',
+      fileName: '1_Self_Bangla_2026.pdf',
+      sizeBytes: 9000,
+      pageCount: 120,
+      lastPage: 44,
+      lastOpenedAt: 500,
+      createdAt: 100,
+      updatedAt: 500,
+      hasLocalFile: true,
+      indexedPages: 120,
+    },
+  ];
+
+  const merged = mergeDrivePdfsIntoLibrary(
+    existing,
+    [
+      {
+        id: 'drv_existing',
+        name: '1_Self_Bangla_2026.pdf',
+        title: '1 Self Bangla 2026',
+        sizeBytes: 9000,
+        modifiedTime: '2026-12-20T10:00:00Z',
+        mimeType: 'application/pdf',
+      },
+      {
+        id: 'drv_new',
+        name: 'Magic_Math.pdf',
+        title: 'Magic Math',
+        sizeBytes: 42000000,
+        modifiedTime: '2026-12-20T11:00:00Z',
+        mimeType: 'application/pdf',
+      },
+    ],
+    999
+  );
+
+  assert.equal(merged.documents.length, 2);
+  assert.equal(merged.linkedDocs.length, 1);
+  assert.equal(merged.addedDocs.length, 1);
+
+  const linked = merged.documents.find((d) => d.id === 'local_1');
+  assert.equal(linked?.driveFileId, 'drv_existing');
+  assert.equal(linked?.lastPage, 44);
+  assert.equal(linked?.pageCount, 120);
+  assert.equal(linked?.hasLocalFile, true);
+
+  const added = merged.documents.find((d) => d.id === 'drive_drv_new');
+  assert.equal(added?.title, 'Magic Math');
+  assert.equal(added?.hasLocalFile, false);
+  assert.equal(added?.driveFileId, 'drv_new');
+  assert.equal(added?.sizeBytes, 42000000);
 });

@@ -6,6 +6,7 @@ import {
   FolderOpen,
   HardDrive,
   Printer,
+  RefreshCw,
   Search,
   Trash2,
   Upload,
@@ -24,9 +25,13 @@ interface LibraryViewProps {
   isOnline: boolean;
   isCellular: boolean;
   isDriveConnected: boolean;
+  driveLoading?: boolean;
   importProgress?: BatchImportProgress | null;
+  transferStatus?: string | null;
+  transferProgress?: number | null;
   onOpenDoc: (docId: string) => void;
   onImportFiles: (files: File[], options?: { isFolder?: boolean }) => void;
+  onRefreshDrive?: () => void;
   onDeleteDoc: (doc: PdfDocumentMeta) => void;
   onRemoveLocalFile: (doc: PdfDocumentMeta) => void;
   onOpenSearch: () => void;
@@ -43,9 +48,13 @@ export function LibraryView({
   isOnline,
   isCellular,
   isDriveConnected,
+  driveLoading,
   importProgress,
+  transferStatus,
+  transferProgress,
   onOpenDoc,
   onImportFiles,
+  onRefreshDrive,
   onDeleteDoc,
   onRemoveLocalFile,
   onOpenSearch,
@@ -202,6 +211,36 @@ export function LibraryView({
           </div>
         )}
 
+        {/* Google Drive PDF cache/download progress */}
+        {!importProgress && transferStatus && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="mt-5 rounded-xl border border-[#1B5E63]/25 dark:border-[#5EB5BC]/30 bg-white dark:bg-[#1D1C1A] px-4 py-3.5 space-y-2"
+          >
+            <div className="flex items-center justify-between gap-3 text-xs">
+              <span className="font-medium text-[#1C1B18] dark:text-[#ECEAE4] truncate">
+                {transferStatus}
+              </span>
+              {typeof transferProgress === 'number' && (
+                <span className="font-mono-tabular text-[#62605A] dark:text-[#9A968C] shrink-0">
+                  {Math.round(transferProgress)}%
+                </span>
+              )}
+            </div>
+            <div className="h-1.5 w-full rounded-full bg-[#ECEAE2] dark:bg-[#2E2C28] overflow-hidden">
+              <div
+                role="progressbar"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={typeof transferProgress === 'number' ? Math.round(transferProgress) : 0}
+                className="h-full rounded-full bg-[#1B5E63] dark:bg-[#5EB5BC] transition-all duration-200"
+                style={{ width: `${Math.max(4, Math.min(100, Math.round(transferProgress ?? 0)))}%` }}
+              />
+            </div>
+          </div>
+        )}
+
         {/* Utility row: Instant search + Connectivity note */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 py-6">
           <button
@@ -235,7 +274,20 @@ export function LibraryView({
                 Connect Google Drive to sync books & notes across devices
               </button>
             ) : (
-              <span>Google Drive sync active</span>
+              <span className="inline-flex items-center gap-2 flex-wrap">
+                <span>Google Drive sync active</span>
+                {onRefreshDrive && (
+                  <button
+                    type="button"
+                    disabled={driveLoading}
+                    onClick={onRefreshDrive}
+                    className="inline-flex items-center gap-1 text-[#1B5E63] dark:text-[#5EB5BC] hover:underline font-medium disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${driveLoading ? 'animate-spin' : ''}`} aria-hidden="true" />
+                    {driveLoading ? 'Checking Drive…' : 'Check for new PDFs'}
+                  </button>
+                )}
+              </span>
             )}
           </div>
         </div>
@@ -307,7 +359,7 @@ export function LibraryView({
                         <span className="block h-1 w-4/5 rounded-full bg-[#F2C94C]/85" />
                       </div>
                       <span className="font-mono-tabular text-[9px] text-[#62605A] dark:text-[#9A968C]">
-                        {doc.pageCount}p
+                        {doc.pageCount > 0 ? `${doc.pageCount}p` : 'PDF'}
                       </span>
                     </div>
 
@@ -316,7 +368,11 @@ export function LibraryView({
                         {doc.title}
                       </h2>
                       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-[#62605A] dark:text-[#9A968C] tabular-nums">
-                        <span>{doc.pageCount} page{doc.pageCount === 1 ? '' : 's'}</span>
+                        <span>
+                          {doc.pageCount > 0
+                            ? `${doc.pageCount} page${doc.pageCount === 1 ? '' : 's'}`
+                            : 'Google Drive PDF'}
+                        </span>
                         <span aria-hidden="true">·</span>
                         <span>{formatBytes(doc.sizeBytes)}</span>
                         <span aria-hidden="true">·</span>
@@ -331,7 +387,13 @@ export function LibraryView({
                         )}
                       </div>
                       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-[#62605A] dark:text-[#9A968C]">
-                        <span>{doc.hasLocalFile ? 'Saved offline' : 'Notes only on device'}</span>
+                        <span>
+                          {doc.hasLocalFile
+                            ? 'Saved offline'
+                            : doc.driveFileId
+                              ? 'In Google Drive · Not cached'
+                              : 'Notes only on device'}
+                        </span>
                         <span aria-hidden="true">·</span>
                         <span>
                           {doc.indexedPages >= doc.pageCount && doc.pageCount > 0
@@ -342,7 +404,7 @@ export function LibraryView({
                         <span>
                           {doc.notesSyncedAt ? `Synced ${formatRelativeTime(doc.notesSyncedAt)}` : 'Local only'}
                         </span>
-                        {doc.driveFileId && (
+                        {doc.driveFileId && doc.hasLocalFile && (
                           <>
                             <span aria-hidden="true">·</span>
                             <span>Google Drive</span>
@@ -355,10 +417,15 @@ export function LibraryView({
                   <div className="flex items-center gap-2 shrink-0 sm:pl-4">
                     <button
                       type="button"
+                      disabled={Boolean(transferStatus)}
                       onClick={() => onOpenDoc(doc.id)}
-                      className="rounded-lg border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] px-3.5 py-2 text-xs font-medium text-[#1C1B18] dark:text-[#ECEAE4] hover:border-[#1B5E63] dark:hover:border-[#5EB5BC] transition-colors whitespace-nowrap min-h-[40px]"
+                      className={`rounded-lg px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap min-h-[40px] disabled:opacity-50 ${
+                        !doc.hasLocalFile && doc.driveFileId
+                          ? 'bg-[#1B5E63] hover:bg-[#14494D] text-white'
+                          : 'border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] text-[#1C1B18] dark:text-[#ECEAE4] hover:border-[#1B5E63] dark:hover:border-[#5EB5BC]'
+                      }`}
                     >
-                      Open
+                      {!doc.hasLocalFile && doc.driveFileId ? 'Cache & Open' : 'Open'}
                     </button>
                     {doc.hasLocalFile && (
                       <button

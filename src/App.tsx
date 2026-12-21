@@ -58,6 +58,7 @@ import {
   type BatchImportProgress,
 } from './utils/batchImport';
 import { removePageBookmark, togglePageBookmark, updateBookmarkLabel } from './utils/bookmarks';
+import { mergeDrivePdfsIntoLibrary } from './utils/googleDriveUtils';
 import { shouldBlockHeavyTransfer } from './utils/syncMerge';
 import { LibraryView } from './components/LibraryView';
 import { StatsView } from './components/StatsView';
@@ -203,24 +204,100 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  // Open a document into the reader
+  // Open a document into the reader (auto-caches from Google Drive in one tap if not yet on this device)
   const openDocument = useCallback(
     async (docId: string, page?: number, annotationId?: string | null) => {
       const meta = documents.find((d) => d.id === docId);
       if (!meta) return;
-      const blob = meta.hasLocalFile ? (await getDocumentBlob(docId)) || null : null;
-      const updatedMeta: PdfDocumentMeta = { ...meta, lastOpenedAt: Date.now() };
-      await saveDocument(updatedMeta);
-      setDocuments((prev) =>
-        prev
-          .map((d) => (d.id === docId ? updatedMeta : d))
-          .sort((a, b) => (b.lastOpenedAt || 0) - (a.lastOpenedAt || 0))
-      );
+
+      let blob: Blob | null = meta.hasLocalFile ? (await getDocumentBlob(docId)) || null : null;
+      let resolvedMeta: PdfDocumentMeta = meta;
+
+      if (!blob && meta.driveFileId) {
+        const accessToken = getDriveAccessToken();
+        if (isOnline && accessToken) {
+          const guard = shouldBlockHeavyTransfer({
+            isOnline,
+            pausePdfOnCellular: syncConfig.pausePdfOnCellular,
+            connectionType,
+            saveData,
+            userOverride: false,
+          });
+          if (guard.blocked) {
+            showToast(guard.reason || 'Connect to Wi-Fi or open Drive Sync to cache this PDF.');
+          } else {
+            try {
+              setTransferStatus(`Caching ${meta.title} offline…`);
+              setTransferProgress(2);
+              const downloaded = await downloadPdfFromDrive({
+                token: accessToken,
+                fileId: meta.driveFileId,
+                expectedSize: meta.sizeBytes,
+                title: meta.title,
+                onProgress: (pct, msg) => {
+                  setTransferProgress(pct);
+                  setTransferStatus(msg);
+                },
+              });
+              const pageCount = await getQuickPageCount(downloaded);
+              const now = Date.now();
+              resolvedMeta = {
+                ...meta,
+                sizeBytes: downloaded.size,
+                pageCount,
+                hasLocalFile: true,
+                lastOpenedAt: now,
+                updatedAt: now,
+              };
+              await saveDocument(resolvedMeta, downloaded);
+              setDocuments((prev) =>
+                prev
+                  .map((d) => (d.id === docId ? resolvedMeta : d))
+                  .sort((a, b) => (b.lastOpenedAt || 0) - (a.lastOpenedAt || 0))
+              );
+              refreshStorage();
+              blob = downloaded;
+              showToast(`Cached “${resolvedMeta.title}” offline (${pageCount} pages).`);
+            } catch (err) {
+              if (err instanceof DriveAuthError) {
+                clearDriveAccessToken();
+                setDriveConnected(false);
+                setDriveNotice(err.message);
+              }
+              showToast(
+                err instanceof Error ? err.message : 'Could not download PDF from Google Drive.'
+              );
+            } finally {
+              setTransferStatus(null);
+              setTransferProgress(null);
+            }
+          }
+        }
+      }
+
+      if (resolvedMeta === meta) {
+        resolvedMeta = { ...meta, lastOpenedAt: Date.now() };
+        await saveDocument(resolvedMeta);
+        setDocuments((prev) =>
+          prev
+            .map((d) => (d.id === docId ? resolvedMeta : d))
+            .sort((a, b) => (b.lastOpenedAt || 0) - (a.lastOpenedAt || 0))
+        );
+      }
+
       setActiveBlob(blob);
       setActiveDocId(docId);
       setJumpTarget(page ? { page, annotationId } : null);
     },
-    [documents]
+    [
+      documents,
+      isOnline,
+      syncConfig.pausePdfOnCellular,
+      connectionType,
+      saveData,
+      refreshStorage,
+      showToast,
+    ]
   );
 
   // Import local PDFs of any size (single files or an entire folder, streamed sequentially into IndexedDB)
@@ -644,6 +721,22 @@ export default function App() {
         ]);
         const pdfSizeBytes = files.reduce((sum, f) => sum + Math.max(0, f.sizeBytes || 0), 0);
         const notesSizeBytes = noteFiles.reduce((sum, f) => sum + Math.max(0, f.sizeBytes || 0), 0);
+
+        // Automatically add/link every PDF found in Google Drive FolioSync PDFs/ to the Library
+        const merged = mergeDrivePdfsIntoLibrary(docsRef.current, files);
+        const toPersist = [...merged.addedDocs, ...merged.linkedDocs];
+        if (toPersist.length > 0) {
+          for (const entry of toPersist) {
+            await saveDocument(entry);
+          }
+          setDocuments(merged.documents);
+          if (merged.addedDocs.length > 0) {
+            showToast(
+              `Found ${merged.addedDocs.length} new PDF${merged.addedDocs.length === 1 ? '' : 's'} in Google Drive FolioSync PDFs/.`
+            );
+          }
+        }
+
         setDriveQuota(quota);
         setDriveFiles(files);
         setDriveNoteFiles(noteFiles);
@@ -670,7 +763,7 @@ export default function App() {
         setDriveLoading(false);
       }
     },
-    [syncConfig.driveFolderId, syncConfig.driveNotesFolderId, handleDriveAuthFailure]
+    [syncConfig.driveFolderId, syncConfig.driveNotesFolderId, handleDriveAuthFailure, showToast]
   );
 
   const handleDriveSignIn = useCallback(async () => {
@@ -1154,9 +1247,13 @@ export default function App() {
           isOnline={isOnline}
           isCellular={connectionType === 'cellular' || saveData}
           isDriveConnected={driveConnected}
+          driveLoading={driveLoading}
           importProgress={importProgress}
+          transferStatus={transferStatus}
+          transferProgress={transferProgress}
           onOpenDoc={(id) => openDocument(id)}
           onImportFiles={handleImportFiles}
+          onRefreshDrive={() => refreshDriveLibrary()}
           onDeleteDoc={confirmDeleteDoc}
           onRemoveLocalFile={confirmRemoveLocal}
           onOpenSearch={() => setSearchOpen(true)}

@@ -40,7 +40,7 @@ export function buildNotesFolderSearchQuery(pdfFolderId: string): string {
 }
 
 export function buildPdfListQuery(folderId?: string): string {
-  const base = `mimeType = '${DRIVE_PDF_MIME}' and trashed = false`;
+  const base = `(mimeType = '${DRIVE_PDF_MIME}' or mimeType = 'application/x-pdf' or (name contains '.pdf' and mimeType != '${DRIVE_FOLDER_MIME}')) and trashed = false`;
   if (!folderId) return base;
   return `'${escapeDriveQueryValue(folderId)}' in parents and ${base}`;
 }
@@ -120,6 +120,11 @@ export function mapRawDriveFile(raw: Record<string, unknown>): DrivePdfFile | nu
     typeof appProps.pageCount === 'string' ? Number.parseInt(appProps.pageCount, 10) : NaN;
   const pageCount = Number.isFinite(rawPageCount) && rawPageCount > 0 ? rawPageCount : undefined;
 
+  const caps =
+    raw.capabilities && typeof raw.capabilities === 'object'
+      ? (raw.capabilities as Record<string, unknown>)
+      : null;
+
   return {
     id,
     name,
@@ -129,6 +134,8 @@ export function mapRawDriveFile(raw: Record<string, unknown>): DrivePdfFile | nu
     appDocId,
     pageCount,
     mimeType: typeof raw.mimeType === 'string' ? raw.mimeType : DRIVE_PDF_MIME,
+    ...(typeof caps?.canDelete === 'boolean' ? { canDelete: caps.canDelete } : {}),
+    ...(typeof caps?.canEdit === 'boolean' ? { canEdit: caps.canEdit } : {}),
   };
 }
 
@@ -319,4 +326,82 @@ export function computeDriveSyncSummary(params: {
     syncedPdfFiles,
     totalSyncedFiles: syncedNoteFiles + syncedPdfFiles,
   };
+}
+
+export interface MergeDriveLibraryResult {
+  documents: PdfDocumentMeta[];
+  addedDocs: PdfDocumentMeta[];
+  linkedDocs: PdfDocumentMeta[];
+}
+
+/**
+ * Merges PDFs discovered inside Google Drive `FolioSync PDFs/` (including files
+ * manually moved there in Drive) into the app's Library catalog without ever
+ * discarding local progress, notes, bookmarks, or reading stats.
+ */
+export function mergeDrivePdfsIntoLibrary(
+  existingDocs: PdfDocumentMeta[],
+  driveFiles: DrivePdfFile[],
+  now = Date.now()
+): MergeDriveLibraryResult {
+  const nextDocs = existingDocs.map((d) => ({ ...d }));
+  const addedDocs: PdfDocumentMeta[] = [];
+  const linkedDocs: PdfDocumentMeta[] = [];
+
+  for (const file of driveFiles) {
+    const lowerName = file.name.trim().toLowerCase();
+    const matchIndex = nextDocs.findIndex(
+      (d) =>
+        d.driveFileId === file.id ||
+        (Boolean(file.appDocId) && d.id === file.appDocId) ||
+        (!d.driveFileId && d.fileName.trim().toLowerCase() === lowerName)
+    );
+
+    if (matchIndex !== -1) {
+      const current = nextDocs[matchIndex];
+      const nextSize =
+        !current.hasLocalFile || current.sizeBytes <= 0 ? file.sizeBytes : current.sizeBytes;
+      const nextPageCount =
+        current.pageCount > 0 ? current.pageCount : file.pageCount || 0;
+      const needsUpdate =
+        current.driveFileId !== file.id ||
+        current.driveModifiedAt !== file.modifiedTime ||
+        current.sizeBytes !== nextSize ||
+        current.pageCount !== nextPageCount;
+
+      if (needsUpdate) {
+        const updated: PdfDocumentMeta = {
+          ...current,
+          driveFileId: file.id,
+          driveModifiedAt: file.modifiedTime,
+          sizeBytes: nextSize,
+          pageCount: nextPageCount,
+          updatedAt: now,
+        };
+        nextDocs[matchIndex] = updated;
+        linkedDocs.push(updated);
+      }
+      continue;
+    }
+
+    const created: PdfDocumentMeta = {
+      id: file.appDocId || `drive_${file.id}`,
+      title: file.title,
+      fileName: file.name,
+      sizeBytes: file.sizeBytes,
+      pageCount: file.pageCount || 0,
+      lastPage: 1,
+      lastOpenedAt: 0,
+      createdAt: file.modifiedTime ? Date.parse(file.modifiedTime) || now : now,
+      updatedAt: now,
+      hasLocalFile: false,
+      driveFileId: file.id,
+      driveModifiedAt: file.modifiedTime,
+      indexedPages: 0,
+    };
+    nextDocs.push(created);
+    addedDocs.push(created);
+  }
+
+  return { documents: nextDocs, addedDocs, linkedDocs };
 }
