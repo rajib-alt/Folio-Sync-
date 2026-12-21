@@ -48,9 +48,25 @@ export function PdfPageCanvas({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [inView, setInView] = useState(forceRender || pageNumber <= 2);
   const [rendered, setRendered] = useState(false);
+  const [renderError, setRenderError] = useState<string | null>(null);
+  const [retryToken, setRetryToken] = useState(0);
+  const [renderedSize, setRenderedSize] = useState<{
+    pageNumber: number;
+    scale: number;
+    width: number;
+    height: number;
+  } | null>(null);
 
   const estWidth = Math.max(120, Math.floor(baseWidth * scale));
   const estHeight = Math.max(160, Math.floor(baseHeight * scale));
+  const activeWidth =
+    renderedSize && renderedSize.pageNumber === pageNumber && renderedSize.scale === scale
+      ? renderedSize.width
+      : estWidth;
+  const activeHeight =
+    renderedSize && renderedSize.pageNumber === pageNumber && renderedSize.scale === scale
+      ? renderedSize.height
+      : estHeight;
 
   useEffect(() => {
     if (forceRender) {
@@ -86,6 +102,8 @@ export function PdfPageCanvas({
       return;
     }
 
+    setRendered(false);
+    setRenderError(null);
     const { promise, cancel } = renderPdfPage({
       pdfDoc,
       pageNumber,
@@ -95,41 +113,67 @@ export function PdfPageCanvas({
     });
     let active = true;
     promise
-      .then(() => {
-        if (active) setRendered(true);
+      .then((size) => {
+        if (!active) return;
+        setRenderedSize({
+          pageNumber,
+          scale,
+          width: Math.max(120, Math.floor(size.width)),
+          height: Math.max(160, Math.floor(size.height)),
+        });
+        setRendered(true);
       })
-      .catch(() => {
-        // Ignore cancelled renders during rapid zoom/scroll
+      .catch((err) => {
+        if (!active) return;
+        const name = (err as { name?: string })?.name || '';
+        const msg = err instanceof Error ? err.message : '';
+        if (name === 'RenderingCancelledException' || msg === 'Cancelled') {
+          return;
+        }
+        setRenderError(msg || 'Could not render this scanned page.');
       });
 
     return () => {
       active = false;
       cancel();
     };
-  }, [inView, pdfDoc, pageNumber, scale]);
+  }, [inView, forceRender, pdfDoc, pageNumber, scale, retryToken]);
 
   return (
     <div
       ref={wrapperRef}
       data-page-number={pageNumber}
       className="relative mx-auto bg-white shadow-[0_1px_4px_rgba(28,27,24,0.08)] border border-[#E5E3DC] dark:border-[#2E2C28] rounded-[3px] overflow-hidden"
-      style={{ width: estWidth, height: estHeight }}
+      style={{ width: activeWidth, height: activeHeight }}
     >
       <canvas
         ref={canvasRef}
         data-testid={`pdf-canvas-p${pageNumber}`}
-        className="block w-full h-full"
+        className="block w-full h-full bg-white"
       />
-      {!rendered && (
+      {!rendered && !renderError && (
         <div className="absolute inset-0 flex items-center justify-center bg-[#FAF9F6] text-xs font-mono-tabular text-[#62605A]">
           Page {pageNumber}
+        </div>
+      )}
+      {renderError && (
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-[#FAF9F6] px-6 text-center text-xs text-[#62605A]">
+          <p className="font-medium text-[#1C1B18]">Page {pageNumber} failed to render</p>
+          <p className="max-w-xs break-words">{renderError}</p>
+          <button
+            type="button"
+            onClick={() => setRetryToken((t) => t + 1)}
+            className="mt-1 rounded-lg border border-[#E5E3DC] bg-white px-3 py-1.5 text-xs font-medium text-[#1C1B18] hover:border-[#1B5E63]"
+          >
+            Retry page
+          </button>
         </div>
       )}
       <AnnotationLayer
         docId={docId}
         pageNumber={pageNumber}
-        width={estWidth}
-        height={estHeight}
+        width={activeWidth}
+        height={activeHeight}
         annotations={annotations}
         toolMode={toolMode}
         activeColor={activeColor}

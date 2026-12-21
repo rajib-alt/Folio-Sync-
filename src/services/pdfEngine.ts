@@ -3,8 +3,14 @@ import { PDFDocument, rgb, StandardFonts, LineCapStyle } from 'pdf-lib';
 import type { AnnotationRecord, ExportOptions, PageTextEntry } from '../types';
 import { ANNOTATION_COLORS } from '../types';
 import { parsePageRange } from '../utils/pageRange';
+import { computeCanvasRenderGeometry } from '../utils/pdfRenderUtils';
 
-// Configure PDF.js worker using local bundled asset (works 100% offline & on any GitHub Pages subpath)
+// Configure PDF.js worker and bundled decoders using local assets (works 100% offline & on any subpath)
+function getPdfjsAssetUrl(subpath: string): string | undefined {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return undefined;
+  return new URL(`pdfjs/${subpath}`, document.baseURI).href;
+}
+
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('pdf.worker.min.mjs', document.baseURI).href;
 }
@@ -28,7 +34,15 @@ export async function openPdfFromBlob(blob: Blob): Promise<OpenedPdfHandle> {
       rangeChunkSize: 65536 * 2,
       disableAutoFetch: true,
       disableStream: false,
+      cMapUrl: getPdfjsAssetUrl('cmaps/'),
       cMapPacked: true,
+      iccUrl: getPdfjsAssetUrl('iccs/'),
+      standardFontDataUrl: getPdfjsAssetUrl('standard_fonts/'),
+      wasmUrl: getPdfjsAssetUrl('wasm/'),
+      // Disable worker ImageDecoder so non-standard scanned/CamScanner JPEGs fall back
+      // to PDF.js's deterministic JS/WASM image decoders instead of rendering blank frames.
+      isImageDecoderSupported: false,
+      useSystemFonts: true,
     });
     const doc = await task.promise;
     return {
@@ -82,28 +96,37 @@ export function renderPdfPage(params: {
     if (cancelled) throw new Error('Cancelled');
 
     const viewport = page.getViewport({ scale });
-    const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
-    const targetW = Math.floor(viewport.width * dpr);
-    const targetH = Math.floor(viewport.height * dpr);
+    const geo = computeCanvasRenderGeometry({
+      viewportWidth: viewport.width,
+      viewportHeight: viewport.height,
+      devicePixelRatio: window.devicePixelRatio || 1,
+      maxDpr,
+    });
 
-    if (canvas.width !== targetW || canvas.height !== targetH) {
-      canvas.width = targetW;
-      canvas.height = targetH;
+    if (canvas.width !== geo.canvasWidth || canvas.height !== geo.canvasHeight) {
+      canvas.width = geo.canvasWidth;
+      canvas.height = geo.canvasHeight;
     }
-    canvas.style.width = `${Math.floor(viewport.width)}px`;
-    canvas.style.height = `${Math.floor(viewport.height)}px`;
+    canvas.style.width = `${geo.cssWidth}px`;
+    canvas.style.height = `${geo.cssHeight}px`;
 
     const ctx = canvas.getContext('2d', { alpha: false });
     if (!ctx) throw new Error('Canvas context unavailable');
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    // Reset to identity before filling white so an alpha:false canvas never shows black edges
+    // on fractional DPR displays (e.g. 125% Windows scaling), then let PDF.js apply `transform`.
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, geo.canvasWidth, geo.canvasHeight);
 
     renderTask = page.render({
       canvasContext: ctx,
-      canvas,
+      canvas: null,
       viewport,
+      transform: geo.transform,
+      background: '#ffffff',
     });
     await renderTask.promise;
-    return { width: viewport.width, height: viewport.height };
+    return { width: geo.cssWidth, height: geo.cssHeight };
   })();
 
   return {

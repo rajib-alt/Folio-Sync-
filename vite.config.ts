@@ -79,6 +79,20 @@ export default defineConfig(() => {
                 },
               },
             },
+            {
+              urlPattern: /\/pdfjs\/.*\.(wasm|js|bcmap|pfb|icc)$/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'pdfjs-decoders-cache',
+                expiration: {
+                  maxEntries: 250,
+                  maxAgeSeconds: 60 * 60 * 24 * 365,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
           ],
         },
         devOptions: {
