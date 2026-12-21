@@ -1,8 +1,9 @@
-import { useRef } from 'react';
+import { useEffect, useRef } from 'react';
 import {
   BookOpen,
   CloudOff,
   FilePlus2,
+  FolderOpen,
   HardDrive,
   Printer,
   Search,
@@ -10,6 +11,7 @@ import {
   Upload,
 } from 'lucide-react';
 import type { AnnotationRecord, PdfDocumentMeta } from '../types';
+import type { BatchImportProgress } from '../utils/batchImport';
 import { formatBytes, formatRelativeTime } from '../utils/format';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -21,9 +23,10 @@ interface LibraryViewProps {
   pendingSyncCount: number;
   isOnline: boolean;
   isCellular: boolean;
-  hasToken: boolean;
+  isDriveConnected: boolean;
+  importProgress?: BatchImportProgress | null;
   onOpenDoc: (docId: string) => void;
-  onImportFiles: (files: FileList) => void;
+  onImportFiles: (files: File[], options?: { isFolder?: boolean }) => void;
   onDeleteDoc: (doc: PdfDocumentMeta) => void;
   onRemoveLocalFile: (doc: PdfDocumentMeta) => void;
   onOpenSearch: () => void;
@@ -39,7 +42,8 @@ export function LibraryView({
   pendingSyncCount,
   isOnline,
   isCellular,
-  hasToken,
+  isDriveConnected,
+  importProgress,
   onOpenDoc,
   onImportFiles,
   onDeleteDoc,
@@ -49,6 +53,15 @@ export function LibraryView({
   onPrintDoc,
 }: LibraryViewProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
+  const isImporting = Boolean(importProgress);
+
+  useEffect(() => {
+    const input = folderInputRef.current;
+    if (!input) return;
+    input.setAttribute('webkitdirectory', '');
+    input.setAttribute('directory', '');
+  }, []);
 
   const noteCountByDoc = new Map<string, number>();
   const highlightCountByDoc = new Map<string, number>();
@@ -77,7 +90,7 @@ export function LibraryView({
               Quiet reading desk for heavy PDFs and lasting notes.
             </h1>
             <p className="text-sm sm:text-base text-[#62605A] dark:text-[#9A968C] leading-relaxed">
-              Annotate photo-based scans, search every note and page offline, export printed ranges, and sync lightweight notes to your private GitHub repository without touching mobile data for large books.
+              Annotate photo-based scans, search every note and page offline, export printed ranges, and sync books and notes inside your private Google Drive folder without wasting mobile data.
             </p>
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#62605A] dark:text-[#9A968C] tabular-nums pt-1">
               <span>{documents.length} document{documents.length === 1 ? '' : 's'}</span>
@@ -102,7 +115,7 @@ export function LibraryView({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3 shrink-0">
+          <div className="flex flex-wrap items-center gap-2.5 sm:gap-3 shrink-0">
             <PWAInstallButton />
             <input
               ref={fileInputRef}
@@ -113,21 +126,81 @@ export function LibraryView({
               className="sr-only"
               onChange={(e) => {
                 if (e.target.files && e.target.files.length > 0) {
-                  onImportFiles(e.target.files);
+                  const snapshot = Array.from(e.target.files);
                   e.target.value = '';
+                  onImportFiles(snapshot);
+                }
+              }}
+            />
+            <input
+              ref={folderInputRef}
+              type="file"
+              multiple
+              accept="application/pdf,.pdf"
+              aria-label="Import folder of PDF files"
+              className="sr-only"
+              onChange={(e) => {
+                if (e.target.files && e.target.files.length > 0) {
+                  const snapshot = Array.from(e.target.files);
+                  e.target.value = '';
+                  onImportFiles(snapshot, { isFolder: true });
                 }
               }}
             />
             <button
               type="button"
+              disabled={isImporting}
+              onClick={() => folderInputRef.current?.click()}
+              className="inline-flex items-center gap-2 rounded-lg border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] hover:border-[#1B5E63] dark:hover:border-[#5EB5BC] text-[#1C1B18] dark:text-[#ECEAE4] px-3.5 py-2.5 text-sm font-medium transition-colors whitespace-nowrap shrink-0 min-h-[44px] disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              <FolderOpen className="w-4 h-4 text-[#1B5E63] dark:text-[#5EB5BC]" aria-hidden="true" />
+              Import Folder
+            </button>
+            <button
+              type="button"
+              disabled={isImporting}
               onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-2 rounded-lg bg-[#1B5E63] hover:bg-[#14494D] text-white px-4 py-2.5 text-sm font-medium transition-colors whitespace-nowrap shrink-0 min-h-[44px]"
+              className="inline-flex items-center gap-2 rounded-lg bg-[#1B5E63] hover:bg-[#14494D] text-white px-4 py-2.5 text-sm font-medium transition-colors whitespace-nowrap shrink-0 min-h-[44px] disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <FilePlus2 className="w-4 h-4" aria-hidden="true" />
               Import PDF
             </button>
           </div>
         </div>
+
+        {/* Batch folder import progress */}
+        {importProgress && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="mt-5 rounded-xl border border-[#1B5E63]/25 dark:border-[#5EB5BC]/30 bg-white dark:bg-[#1D1C1A] px-4 py-3.5 space-y-2"
+          >
+            <div className="flex items-center justify-between gap-3 text-xs">
+              <span className="font-medium text-[#1C1B18] dark:text-[#ECEAE4] truncate">
+                Importing {importProgress.current} of {importProgress.total}
+                {importProgress.folderName ? ` from “${importProgress.folderName}”` : ''}…
+              </span>
+              <span className="font-mono-tabular text-[#62605A] dark:text-[#9A968C] shrink-0">
+                {Math.round((importProgress.current / Math.max(1, importProgress.total)) * 100)}%
+              </span>
+            </div>
+            <div className="h-1.5 w-full rounded-full bg-[#ECEAE2] dark:bg-[#2E2C28] overflow-hidden">
+              <div
+                role="progressbar"
+                aria-valuemin={0}
+                aria-valuemax={importProgress.total}
+                aria-valuenow={importProgress.current}
+                className="h-full rounded-full bg-[#1B5E63] dark:bg-[#5EB5BC] transition-all duration-200"
+                style={{
+                  width: `${Math.min(100, Math.round((importProgress.current / Math.max(1, importProgress.total)) * 100))}%`,
+                }}
+              />
+            </div>
+            <p className="text-[11px] text-[#62605A] dark:text-[#9A968C] truncate">
+              {importProgress.currentFileName}
+            </p>
+          </div>
+        )}
 
         {/* Utility row: Instant search + Connectivity note */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 py-6">
@@ -153,16 +226,16 @@ export function LibraryView({
               </span>
             ) : isCellular ? (
               <span>Mobile data mode — heavy PDF transfers paused</span>
-            ) : !hasToken ? (
+            ) : !isDriveConnected ? (
               <button
                 type="button"
                 onClick={onOpenSync}
                 className="inline-flex items-center gap-1.5 hover:text-[#1B5E63] dark:hover:text-[#5EB5BC] underline underline-offset-2"
               >
-                Connect GitHub token to sync across Android & browser
+                Connect Google Drive to sync books & notes across devices
               </button>
             ) : (
-              <span>Notes-only sync active</span>
+              <span>Google Drive sync active</span>
             )}
           </div>
         </div>
@@ -175,23 +248,33 @@ export function LibraryView({
               Your library is empty
             </h2>
             <p className="mt-2 text-sm text-[#62605A] dark:text-[#9A968C] max-w-md mx-auto">
-              Import any PDF from this device—including large 400 MB+ scanned books—or pull documents from your private GitHub repository.
+              Import any PDF from this device—including large 400 MB+ scanned books—or download documents from your Google Drive FolioSync PDFs folder.
             </p>
-            <div className="mt-6 flex items-center justify-center gap-3">
+            <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
               <button
                 type="button"
+                disabled={isImporting}
                 onClick={() => fileInputRef.current?.click()}
-                className="inline-flex items-center gap-2 rounded-lg bg-[#1B5E63] hover:bg-[#14494D] text-white px-4 py-2.5 text-sm font-medium transition-colors"
+                className="inline-flex items-center gap-2 rounded-lg bg-[#1B5E63] hover:bg-[#14494D] text-white px-4 py-2.5 text-sm font-medium transition-colors disabled:opacity-50"
               >
                 <Upload className="w-4 h-4" aria-hidden="true" />
                 Import PDF
               </button>
               <button
                 type="button"
+                disabled={isImporting}
+                onClick={() => folderInputRef.current?.click()}
+                className="inline-flex items-center gap-2 rounded-lg border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] px-4 py-2.5 text-sm font-medium text-[#1C1B18] dark:text-[#ECEAE4] hover:border-[#1B5E63] transition-colors disabled:opacity-50"
+              >
+                <FolderOpen className="w-4 h-4 text-[#1B5E63] dark:text-[#5EB5BC]" aria-hidden="true" />
+                Import Folder
+              </button>
+              <button
+                type="button"
                 onClick={onOpenSync}
                 className="inline-flex items-center gap-2 rounded-lg border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] px-4 py-2.5 text-sm font-medium text-[#1C1B18] dark:text-[#ECEAE4] hover:border-[#1B5E63] transition-colors"
               >
-                Configure GitHub
+                Open Google Drive
               </button>
             </div>
           </div>

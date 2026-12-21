@@ -2,11 +2,11 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Moon, Sun, X } from 'lucide-react';
 import type {
   AnnotationRecord,
+  DriveNoteFile,
   DrivePdfFile,
   DriveQuotaInfo,
   PageTextEntry,
   PdfDocumentMeta,
-  RemotePdfEntry,
   SearchResult,
   SyncConfig,
 } from './types';
@@ -19,10 +19,8 @@ import {
   listAllAnnotations,
   listAllPageTexts,
   listDocuments,
-  loadRememberedToken,
   loadSyncConfig,
   loadThemePreference,
-  persistRememberedToken,
   persistSyncConfig,
   persistThemePreference,
   removeLocalPdfFile,
@@ -31,11 +29,6 @@ import {
   saveDocument,
   savePageTextsBatch,
 } from './services/storage';
-import {
-  downloadPdfFromRepo,
-  syncDocNotes,
-  uploadPdfToRepo,
-} from './services/github';
 import {
   clearDriveAccessToken,
   getDriveAccessToken,
@@ -49,13 +42,21 @@ import {
   downloadPdfFromDrive,
   fetchDriveQuota,
   findOrCreateFolioSyncFolder,
+  findOrCreateNotesFolder,
+  listDriveNoteFiles,
   listDrivePdfs,
+  syncDocNotesOnDrive,
   uploadPdfToDrive,
 } from './services/googleDrive';
 import { getQuickPageCount } from './services/pdfEngine';
 import { generateSampleAtlas } from './services/samplePdf';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
-import { generateId, hashFileQuick } from './utils/format';
+import { hashFileQuick } from './utils/format';
+import {
+  filterAndSortPdfFiles,
+  formatBatchImportSummary,
+  type BatchImportProgress,
+} from './utils/batchImport';
 import { removePageBookmark, togglePageBookmark, updateBookmarkLabel } from './utils/bookmarks';
 import { shouldBlockHeavyTransfer } from './utils/syncMerge';
 import { LibraryView } from './components/LibraryView';
@@ -96,7 +97,7 @@ export default function App() {
   const [printBlob, setPrintBlob] = useState<Blob | null>(null);
 
   const [syncConfig, setSyncConfig] = useState<SyncConfig>(loadSyncConfig);
-  const [token, setToken] = useState<string>(loadRememberedToken);
+  const [importProgress, setImportProgress] = useState<BatchImportProgress | null>(null);
   const [transferStatus, setTransferStatus] = useState<string | null>(null);
   const [transferProgress, setTransferProgress] = useState<number | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -111,6 +112,7 @@ export default function App() {
   const [driveNotice, setDriveNotice] = useState<string | null>(null);
   const [driveQuota, setDriveQuota] = useState<DriveQuotaInfo | null>(null);
   const [driveFiles, setDriveFiles] = useState<DrivePdfFile[] | null>(null);
+  const [driveNoteFiles, setDriveNoteFiles] = useState<DriveNoteFile[] | null>(null);
   const [driveLoading, setDriveLoading] = useState(false);
 
   const showToast = useCallback((msg: string) => {
@@ -179,6 +181,7 @@ export default function App() {
         setDriveConnected(false);
         setDriveQuota(null);
         setDriveFiles(null);
+        setDriveNoteFiles(null);
       }
     );
     return unsubscribe;
@@ -220,47 +223,107 @@ export default function App() {
     [documents]
   );
 
-  // Import local PDFs of any size (including 400MB+ files streamed as Blobs into IndexedDB)
+  // Import local PDFs of any size (single files or an entire folder, streamed sequentially into IndexedDB)
   const handleImportFiles = useCallback(
-    async (fileList: FileList) => {
-      const files = Array.from(fileList).filter(
-        (f) => f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')
-      );
-      if (files.length === 0) {
-        showToast('Select one or more PDF files.');
+    async (fileList: File[], options?: { isFolder?: boolean }) => {
+      const { pdfs, skippedCount, folderName } = filterAndSortPdfFiles(fileList);
+      if (pdfs.length === 0) {
+        if (options?.isFolder || folderName) {
+          showToast(
+            folderName
+              ? `No PDF files found inside “${folderName}”.`
+              : 'No PDF files found in the selected folder.'
+          );
+        } else {
+          showToast('Select one or more PDF files.');
+        }
         return;
       }
 
-      for (const file of files) {
-        try {
-          const sha = await hashFileQuick(file);
-          const pageCount = await getQuickPageCount(file);
-          const now = Date.now();
-          const meta: PdfDocumentMeta = {
-            id: `doc_${sha}`,
-            title: file.name.replace(/\.pdf$/i, '').replace(/[-_]+/g, ' ').trim() || file.name,
-            fileName: file.name,
-            sizeBytes: file.size,
-            pageCount,
-            lastPage: 1,
-            lastOpenedAt: now,
-            createdAt: now,
-            updatedAt: now,
-            sha256: sha,
-            hasLocalFile: true,
-            indexedPages: 0,
-          };
-          await saveDocument(meta, file);
-          setDocuments((prev) => {
-            const others = prev.filter((d) => d.id !== meta.id);
-            return [meta, ...others];
-          });
-          showToast(`Saved “${meta.title}” offline (${pageCount} pages).`);
-        } catch {
-          showToast(`Could not import “${file.name}”.`);
+      const showProgress = pdfs.length > 1 || Boolean(options?.isFolder);
+      let imported = 0;
+      let updated = 0;
+      let failed = 0;
+
+      try {
+        for (let i = 0; i < pdfs.length; i++) {
+          const file = pdfs[i];
+          if (showProgress) {
+            setImportProgress({
+              current: i + 1,
+              total: pdfs.length,
+              currentFileName: file.name,
+              folderName,
+            });
+          }
+          try {
+            const sha = await hashFileQuick(file);
+            const docId = `doc_${sha}`;
+            const pageCount = await getQuickPageCount(file);
+            const now = Date.now();
+            const existing = docsRef.current.find((d) => d.id === docId);
+            const meta: PdfDocumentMeta = existing
+              ? {
+                  ...existing,
+                  fileName: file.name,
+                  sizeBytes: file.size,
+                  pageCount,
+                  hasLocalFile: true,
+                  sha256: sha,
+                  updatedAt: now,
+                }
+              : {
+                  id: docId,
+                  title:
+                    file.name.replace(/\.pdf$/i, '').replace(/[-_]+/g, ' ').trim() || file.name,
+                  fileName: file.name,
+                  sizeBytes: file.size,
+                  pageCount,
+                  lastPage: 1,
+                  lastOpenedAt: now,
+                  createdAt: now,
+                  updatedAt: now,
+                  sha256: sha,
+                  hasLocalFile: true,
+                  indexedPages: 0,
+                };
+            await saveDocument(meta, file);
+            setDocuments((prev) => {
+              const others = prev.filter((d) => d.id !== meta.id);
+              return [meta, ...others];
+            });
+            if (existing) {
+              updated++;
+            } else {
+              imported++;
+            }
+          } catch {
+            failed++;
+          }
         }
+      } finally {
+        setImportProgress(null);
       }
+
       refreshStorage();
+
+      if (pdfs.length === 1 && !options?.isFolder && failed === 0 && skippedCount === 0) {
+        const single = pdfs[0];
+        const title =
+          single.name.replace(/\.pdf$/i, '').replace(/[-_]+/g, ' ').trim() || single.name;
+        showToast(updated > 0 ? `Refreshed “${title}” offline.` : `Saved “${title}” offline.`);
+        return;
+      }
+
+      showToast(
+        formatBatchImportSummary({
+          imported,
+          updated,
+          failed,
+          skipped: skippedCount,
+          folderName: options?.isFolder ? folderName : null,
+        })
+      );
     },
     [showToast, refreshStorage]
   );
@@ -467,207 +530,94 @@ export default function App() {
     [activeDocId, openDocument]
   );
 
-  const handleSaveConfig = useCallback((nextConfig: SyncConfig, nextToken: string) => {
+  const handleSaveConfig = useCallback((nextConfig: SyncConfig) => {
     setSyncConfig(nextConfig);
-    setToken(nextToken);
     persistSyncConfig(nextConfig);
-    persistRememberedToken(nextToken, nextConfig.rememberToken);
   }, []);
-
-  // Lightweight JSON-only sync for ALL notes & annotations (safe on mobile data!)
-  const handleSyncNotesAll = useCallback(async (): Promise<string> => {
-    if (!isOnline) throw new Error('You are currently offline. Notes stay queued until reconnected.');
-    if (!token.trim()) throw new Error('Add your GitHub Personal Access Token first.');
-    if (!syncConfig.githubOwner.trim() || !syncConfig.notesRepo.trim()) {
-      throw new Error('Configure your GitHub username and private Notes repo first.');
-    }
-
-    const allWithDeleted = await listAllAnnotations(true);
-    let syncedDocs = 0;
-    let pushedDocs = 0;
-
-    for (const doc of documents) {
-      const localDocAnns = allWithDeleted.filter((a) => a.docId === doc.id);
-      const res = await syncDocNotes({
-        token,
-        config: syncConfig,
-        doc,
-        localAnnotations: localDocAnns,
-      });
-      await replaceDocAnnotations(doc.id, res.merged);
-      await clearSyncQueueItem(doc.id);
-      const updatedDoc: PdfDocumentMeta = { ...doc, notesSyncedAt: res.syncedAt };
-      await saveDocument(updatedDoc);
-      syncedDocs++;
-      if (res.pushed) pushedDocs++;
-    }
-
-    const [freshDocs, freshAnns, freshQueue] = await Promise.all([
-      listDocuments(),
-      listAllAnnotations(false),
-      getSyncQueue(),
-    ]);
-    const now = Date.now();
-    const remotePdfCount = freshDocs.filter((d) => d.hasRemotePdf).length;
-    const nextCfg: SyncConfig = {
-      ...syncConfig,
-      lastSyncedAt: now,
-      lastSyncedNoteFiles: syncedDocs,
-      lastSyncedPushedFiles: pushedDocs,
-      lastSyncedPdfFiles: Math.max(syncConfig.lastSyncedPdfFiles ?? 0, remotePdfCount),
-    };
-    setSyncConfig(nextCfg);
-    persistSyncConfig(nextCfg);
-    setDocuments(freshDocs);
-    setAnnotations(freshAnns);
-    setPendingQueueIds(freshQueue.map((q) => q.docId));
-    const msg = `Synced notes for ${syncedDocs} book${syncedDocs === 1 ? '' : 's'} (${pushedDocs} updated on GitHub).`;
-    showToast(msg);
-    return msg;
-  }, [isOnline, token, syncConfig, documents, showToast]);
-
-  const handleUploadPdf = useCallback(
-    async (doc: PdfDocumentMeta, overrideCellular: boolean) => {
-      const guard = shouldBlockHeavyTransfer({
-        isOnline,
-        pausePdfOnCellular: syncConfig.pausePdfOnCellular,
-        connectionType,
-        saveData,
-        userOverride: overrideCellular,
-      });
-      if (guard.blocked) {
-        showToast(guard.reason || 'Transfer paused.');
-        return;
-      }
-      const blob = await getDocumentBlob(doc.id);
-      if (!blob) {
-        showToast('Local PDF file missing.');
-        return;
-      }
-      try {
-        setTransferStatus(`Uploading ${doc.title}…`);
-        setTransferProgress(5);
-        const res = await uploadPdfToRepo({
-          token,
-          config: syncConfig,
-          doc,
-          blob,
-          onProgress: (pct, msg) => {
-            setTransferProgress(pct);
-            setTransferStatus(msg);
-          },
-        });
-        const updated: PdfDocumentMeta = {
-          ...doc,
-          hasRemotePdf: true,
-          remoteChunked: res.isChunked,
-          remoteChunkCount: res.chunkCount,
-          remotePath: res.remotePath,
-          updatedAt: Date.now(),
-        };
-        await saveDocument(updated);
-        const nextDocs = documents.map((d) => (d.id === doc.id ? updated : d));
-        setDocuments(nextDocs);
-        const nextCfg: SyncConfig = {
-          ...syncConfig,
-          lastSyncedAt: Date.now(),
-          lastSyncedPdfFiles: nextDocs.filter((d) => d.hasRemotePdf).length,
-        };
-        setSyncConfig(nextCfg);
-        persistSyncConfig(nextCfg);
-        showToast(`Uploaded “${doc.title}” to private PDF repo.`);
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : 'PDF upload failed.');
-      } finally {
-        setTransferStatus(null);
-        setTransferProgress(null);
-      }
-    },
-    [isOnline, syncConfig, connectionType, saveData, token, documents, showToast]
-  );
-
-  const handleDownloadPdf = useCallback(
-    async (entry: RemotePdfEntry, overrideCellular: boolean) => {
-      const guard = shouldBlockHeavyTransfer({
-        isOnline,
-        pausePdfOnCellular: syncConfig.pausePdfOnCellular,
-        connectionType,
-        saveData,
-        userOverride: overrideCellular,
-      });
-      if (guard.blocked) {
-        showToast(guard.reason || 'Transfer paused.');
-        return;
-      }
-      try {
-        setTransferStatus(`Downloading ${entry.title}…`);
-        setTransferProgress(5);
-        const blob = await downloadPdfFromRepo({
-          token,
-          config: syncConfig,
-          entry,
-          onProgress: (pct, msg) => {
-            setTransferProgress(pct);
-            setTransferStatus(msg);
-          },
-        });
-        const pageCount = await getQuickPageCount(blob);
-        const now = Date.now();
-        const existing = documents.find((d) => d.id === entry.id || d.fileName === entry.name);
-        const meta: PdfDocumentMeta = existing
-          ? {
-              ...existing,
-              sizeBytes: blob.size,
-              pageCount,
-              hasLocalFile: true,
-              hasRemotePdf: true,
-              remoteChunked: entry.isChunked,
-              remoteChunkCount: entry.chunkCount,
-              remotePath: entry.path,
-              updatedAt: now,
-            }
-          : {
-              id: entry.id || generateId('doc'),
-              title: entry.title,
-              fileName: entry.name,
-              sizeBytes: blob.size,
-              pageCount,
-              lastPage: 1,
-              lastOpenedAt: now,
-              createdAt: now,
-              updatedAt: now,
-              hasLocalFile: true,
-              hasRemotePdf: true,
-              remoteChunked: entry.isChunked,
-              remoteChunkCount: entry.chunkCount,
-              remotePath: entry.path,
-              indexedPages: 0,
-            };
-        await saveDocument(meta, blob);
-        setDocuments((prev) => {
-          const rest = prev.filter((d) => d.id !== meta.id);
-          return [meta, ...rest];
-        });
-        if (activeDocId === meta.id) {
-          setActiveBlob(blob);
-        }
-        refreshStorage();
-        showToast(`Saved “${meta.title}” offline.`);
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : 'PDF download failed.');
-      } finally {
-        setTransferStatus(null);
-        setTransferProgress(null);
-      }
-    },
-    [isOnline, syncConfig, connectionType, saveData, token, documents, activeDocId, refreshStorage, showToast]
-  );
 
   const handleDriveAuthFailure = useCallback((message?: string) => {
     clearDriveAccessToken();
     setDriveConnected(false);
     setDriveNotice(message || 'Your Google Drive session expired. Please sign in again.');
   }, []);
+
+  // Lightweight JSON-only sync for ALL notes, highlights & bookmarks in Google Drive `FolioSync PDFs/notes/`
+  const handleSyncNotesAll = useCallback(async (): Promise<string> => {
+    if (!isOnline) throw new Error('You are currently offline. Notes stay queued until reconnected.');
+    const accessToken = getDriveAccessToken();
+    if (!accessToken) {
+      handleDriveAuthFailure('Sign in with Google Drive to sync your notes folder.');
+      throw new Error('Sign in with Google Drive first.');
+    }
+
+    try {
+      const pdfFolderId = await findOrCreateFolioSyncFolder(accessToken, syncConfig.driveFolderId);
+      const notesFolderId = await findOrCreateNotesFolder(
+        accessToken,
+        pdfFolderId,
+        syncConfig.driveNotesFolderId
+      );
+
+      const allWithDeleted = await listAllAnnotations(true);
+      let syncedDocs = 0;
+      let pushedDocs = 0;
+
+      for (const doc of documents) {
+        const localDocAnns = allWithDeleted.filter((a) => a.docId === doc.id);
+        const res = await syncDocNotesOnDrive({
+          token: accessToken,
+          notesFolderId,
+          doc,
+          localAnnotations: localDocAnns,
+        });
+        await replaceDocAnnotations(doc.id, res.mergedAnnotations);
+        await clearSyncQueueItem(doc.id);
+        const updatedDoc: PdfDocumentMeta = {
+          ...doc,
+          bookmarks: res.mergedBookmarks,
+          driveNotesFileId: res.fileId,
+          notesSyncedAt: res.syncedAt,
+        };
+        await saveDocument(updatedDoc);
+        syncedDocs++;
+        if (res.pushed) pushedDocs++;
+      }
+
+      const [freshDocs, freshAnns, freshQueue, noteFiles] = await Promise.all([
+        listDocuments(),
+        listAllAnnotations(false),
+        getSyncQueue(),
+        listDriveNoteFiles(accessToken, notesFolderId),
+      ]);
+      const notesSizeBytes = noteFiles.reduce((sum, f) => sum + Math.max(0, f.sizeBytes || 0), 0);
+      const now = Date.now();
+      setDriveNoteFiles(noteFiles);
+      setSyncConfig((prev) => {
+        const nextCfg: SyncConfig = {
+          ...prev,
+          driveFolderId: pdfFolderId,
+          driveNotesFolderId: notesFolderId,
+          driveNotesSizeBytes: notesSizeBytes,
+          lastSyncedAt: now,
+          lastSyncedNoteFiles: noteFiles.length,
+          lastSyncedPushedFiles: pushedDocs,
+        };
+        persistSyncConfig(nextCfg);
+        return nextCfg;
+      });
+      setDocuments(freshDocs);
+      setAnnotations(freshAnns);
+      setPendingQueueIds(freshQueue.map((q) => q.docId));
+      const msg = `Synced notes for ${syncedDocs} book${syncedDocs === 1 ? '' : 's'} to Google Drive notes/ (${pushedDocs} updated).`;
+      showToast(msg);
+      return msg;
+    } catch (err) {
+      if (err instanceof DriveAuthError) {
+        handleDriveAuthFailure(err.message);
+      }
+      throw err;
+    }
+  }, [isOnline, syncConfig.driveFolderId, syncConfig.driveNotesFolderId, documents, handleDriveAuthFailure, showToast]);
 
   const refreshDriveLibrary = useCallback(
     async (explicitToken?: string) => {
@@ -679,18 +629,37 @@ export default function App() {
       setDriveLoading(true);
       setDriveNotice(null);
       try {
-        const [quota, folderId] = await Promise.all([
+        const [quota, pdfFolderId] = await Promise.all([
           fetchDriveQuota(accessToken),
           findOrCreateFolioSyncFolder(accessToken, syncConfig.driveFolderId),
         ]);
-        const files = await listDrivePdfs(accessToken, folderId);
+        const notesFolderId = await findOrCreateNotesFolder(
+          accessToken,
+          pdfFolderId,
+          syncConfig.driveNotesFolderId
+        );
+        const [files, noteFiles] = await Promise.all([
+          listDrivePdfs(accessToken, pdfFolderId),
+          listDriveNoteFiles(accessToken, notesFolderId),
+        ]);
+        const pdfSizeBytes = files.reduce((sum, f) => sum + Math.max(0, f.sizeBytes || 0), 0);
+        const notesSizeBytes = noteFiles.reduce((sum, f) => sum + Math.max(0, f.sizeBytes || 0), 0);
         setDriveQuota(quota);
         setDriveFiles(files);
-        if (folderId !== syncConfig.driveFolderId) {
-          const nextCfg: SyncConfig = { ...syncConfig, driveFolderId: folderId };
-          setSyncConfig(nextCfg);
+        setDriveNoteFiles(noteFiles);
+        setSyncConfig((prev) => {
+          const nextCfg: SyncConfig = {
+            ...prev,
+            driveFolderId: pdfFolderId,
+            driveNotesFolderId: notesFolderId,
+            drivePdfSizeBytes: pdfSizeBytes,
+            driveNotesSizeBytes: notesSizeBytes,
+            lastSyncedPdfFiles: files.length,
+            lastSyncedNoteFiles: noteFiles.length,
+          };
           persistSyncConfig(nextCfg);
-        }
+          return nextCfg;
+        });
       } catch (err) {
         if (err instanceof DriveAuthError) {
           handleDriveAuthFailure(err.message);
@@ -701,7 +670,7 @@ export default function App() {
         setDriveLoading(false);
       }
     },
-    [syncConfig, handleDriveAuthFailure]
+    [syncConfig.driveFolderId, syncConfig.driveNotesFolderId, handleDriveAuthFailure]
   );
 
   const handleDriveSignIn = useCallback(async () => {
@@ -739,6 +708,7 @@ export default function App() {
     setDriveConnected(false);
     setDriveQuota(null);
     setDriveFiles(null);
+    setDriveNoteFiles(null);
     setDriveNotice(null);
     showToast('Disconnected Google Drive.');
   }, [showToast]);
@@ -1079,7 +1049,7 @@ export default function App() {
               onClick={() => setSyncOpen(true)}
               className="hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] transition-colors whitespace-nowrap shrink-0"
             >
-              GitHub Sync
+              Drive Sync
             </button>
             <button
               type="button"
@@ -1125,8 +1095,8 @@ export default function App() {
               onClick={() => setSyncOpen(true)}
               className="rounded-lg bg-[#1C1B18] dark:bg-[#ECEAE4] text-white dark:text-[#141413] px-3 sm:px-4 py-2 text-xs font-medium hover:opacity-90 transition-opacity whitespace-nowrap shrink-0 min-h-[38px] sm:min-h-[40px]"
             >
-              <span className="sm:hidden">{token ? 'Sync' : 'GitHub'}</span>
-              <span className="hidden sm:inline">{token ? 'Sync Notes' : 'Connect GitHub'}</span>
+              <span className="sm:hidden">{driveConnected ? 'Sync' : 'Drive'}</span>
+              <span className="hidden sm:inline">{driveConnected ? 'Sync Drive' : 'Connect Drive'}</span>
             </button>
           </div>
         </header>
@@ -1183,7 +1153,8 @@ export default function App() {
           pendingSyncCount={pendingQueueIds.length}
           isOnline={isOnline}
           isCellular={connectionType === 'cellular' || saveData}
-          hasToken={Boolean(token)}
+          isDriveConnected={driveConnected}
+          importProgress={importProgress}
           onOpenDoc={(id) => openDocument(id)}
           onImportFiles={handleImportFiles}
           onDeleteDoc={confirmDeleteDoc}
@@ -1219,7 +1190,6 @@ export default function App() {
       <SyncSettingsModal
         open={syncOpen}
         config={syncConfig}
-        token={token}
         documents={documents}
         pendingCount={pendingQueueIds.length}
         isOnline={isOnline}
@@ -1228,8 +1198,6 @@ export default function App() {
         onClose={() => setSyncOpen(false)}
         onSaveConfig={handleSaveConfig}
         onSyncNotesAll={handleSyncNotesAll}
-        onUploadPdf={handleUploadPdf}
-        onDownloadPdf={handleDownloadPdf}
         transferStatus={transferStatus}
         transferProgress={transferProgress}
         driveUserEmail={driveUserEmail}
@@ -1238,6 +1206,7 @@ export default function App() {
         driveNotice={driveNotice}
         driveQuota={driveQuota}
         driveFiles={driveFiles}
+        driveNoteFiles={driveNoteFiles}
         driveLoading={driveLoading}
         onDriveSignIn={handleDriveSignIn}
         onDriveSignOut={handleDriveSignOut}

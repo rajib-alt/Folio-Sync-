@@ -10,11 +10,10 @@ import {
   Eraser,
   Highlighter,
   Loader2,
-  Minus,
   MousePointer2,
+  MoveHorizontal,
   PanelRight,
   PenLine,
-  Plus,
   Printer,
   ScanText,
   Search,
@@ -23,6 +22,8 @@ import {
   Trash2,
   Undo2,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import type {
   AnnotationColor,
@@ -41,6 +42,13 @@ import {
 import { runPageOcr, type OcrProgress } from '../services/ocr';
 import { isPageBookmarked, sortBookmarks } from '../utils/bookmarks';
 import { formatBytes, formatRelativeTime, generateId } from '../utils/format';
+import {
+  MAX_ZOOM,
+  MIN_ZOOM,
+  computeFitToWidthScale,
+  parseZoomInput,
+  stepZoom,
+} from '../utils/zoom';
 import { PdfPageCanvas } from './PdfPageCanvas';
 
 interface ReaderViewProps {
@@ -106,6 +114,10 @@ export function ReaderView({
   const [pageInput, setPageInput] = useState<string>(String(initialPage || doc.lastPage || 1));
   const [scale, setScale] = useState<number>(() =>
     typeof window !== 'undefined' && window.innerWidth < 640 ? 0.62 : 1.05
+  );
+  const [fitToWidth, setFitToWidth] = useState<boolean>(false);
+  const [zoomInput, setZoomInput] = useState<string>(() =>
+    `${Math.round((typeof window !== 'undefined' && window.innerWidth < 640 ? 0.62 : 1.05) * 100)}%`
   );
   const [toolMode, setToolMode] = useState<ToolMode>('select');
   const [activeColor, setActiveColor] = useState<AnnotationColor>('amber');
@@ -193,7 +205,51 @@ export function ReaderView({
     }
   }, [transitionStyle]);
 
-  // Keyboard shortcuts: B toggles bookmark; Left/Right & PageUp/PageDown turn pages
+  // Sync editable zoom input display whenever scale changes
+  useEffect(() => {
+    setZoomInput(`${Math.round(scale * 100)}%`);
+  }, [scale]);
+
+  const calculateFitWidthScale = useCallback(() => {
+    const el = scrollContainerRef.current;
+    if (!el || baseSize.w <= 0) return scale;
+    const horizPad = window.innerWidth < 640 ? 24 : 64;
+    return computeFitToWidthScale({
+      containerWidth: el.clientWidth,
+      pageWidth: baseSize.w,
+      horizontalPadding: horizPad,
+    });
+  }, [baseSize.w, scale]);
+
+  const handleZoomOut = useCallback(() => {
+    setFitToWidth(false);
+    setScale((s) => stepZoom(s, 'out'));
+  }, []);
+
+  const handleZoomIn = useCallback(() => {
+    setFitToWidth(false);
+    setScale((s) => stepZoom(s, 'in'));
+  }, []);
+
+  const handleFitToWidth = useCallback(() => {
+    setFitToWidth(true);
+    const fitted = calculateFitWidthScale();
+    setScale(fitted);
+    setZoomInput(`${Math.round(fitted * 100)}%`);
+  }, [calculateFitWidthScale]);
+
+  const commitZoomInput = useCallback(() => {
+    const parsed = parseZoomInput(zoomInput);
+    if (parsed !== null) {
+      setFitToWidth(false);
+      setScale(parsed);
+      setZoomInput(`${Math.round(parsed * 100)}%`);
+    } else {
+      setZoomInput(`${Math.round(scale * 100)}%`);
+    }
+  }, [zoomInput, scale]);
+
+  // Keyboard shortcuts: B toggles bookmark; Left/Right & PageUp/PageDown turn pages; Ctrl/Cmd + +/-/0 zoom
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -201,7 +257,25 @@ export function ReaderView({
       if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) {
         return;
       }
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if ((e.metaKey || e.ctrlKey) && !e.altKey) {
+        if (e.key === '=' || e.key === '+') {
+          e.preventDefault();
+          handleZoomIn();
+          return;
+        }
+        if (e.key === '-' || e.key === '_') {
+          e.preventDefault();
+          handleZoomOut();
+          return;
+        }
+        if (e.key === '0') {
+          e.preventDefault();
+          handleFitToWidth();
+          return;
+        }
+        return;
+      }
+      if (e.altKey) return;
       if (e.key.toLowerCase() === 'b') {
         e.preventDefault();
         onToggleBookmark(doc.id, currentPage);
@@ -236,7 +310,18 @@ export function ReaderView({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [doc.id, doc.pageCount, pdfHandle, currentPage, viewMode, onToggleBookmark, onPageChange]);
+  }, [
+    doc.id,
+    doc.pageCount,
+    pdfHandle,
+    currentPage,
+    viewMode,
+    onToggleBookmark,
+    onPageChange,
+    handleZoomIn,
+    handleZoomOut,
+    handleFitToWidth,
+  ]);
 
   // Load PDF document from Blob lazily via ObjectURL
   useEffect(() => {
@@ -276,7 +361,7 @@ export function ReaderView({
     };
   }, [blob]);
 
-  // Auto-fit PDF page cleanly whenever viewport is narrower than the page (e.g. Android portrait or resize)
+  // Auto-fit PDF page cleanly on narrow screens and keep synced when Fit-to-width is active
   useEffect(() => {
     const el = scrollContainerRef.current;
     if (!pdfHandle || !el) return;
@@ -285,8 +370,19 @@ export function ReaderView({
       const horizPad = window.innerWidth < 640 ? 24 : 64;
       const availW = el.clientWidth - horizPad;
       if (availW <= 120) return;
-      if (availW < baseSize.w * 1.05) {
-        const fitted = Math.max(0.45, Math.min(1.0, Number((availW / baseSize.w).toFixed(2))));
+      if (fitToWidth) {
+        const fitted = computeFitToWidthScale({
+          containerWidth: el.clientWidth,
+          pageWidth: baseSize.w,
+          horizontalPadding: horizPad,
+        });
+        setScale(fitted);
+      } else if (availW < baseSize.w * 1.05) {
+        const fitted = computeFitToWidthScale({
+          containerWidth: el.clientWidth,
+          pageWidth: baseSize.w,
+          horizontalPadding: horizPad,
+        });
         setScale((prev) => (prev * baseSize.w > availW + 8 ? fitted : prev));
       }
     };
@@ -295,7 +391,7 @@ export function ReaderView({
     const ro = new ResizeObserver(fitIfNeeded);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [pdfHandle, baseSize.w]);
+  }, [pdfHandle, baseSize.w, fitToWidth]);
 
   // Incremental background text indexing (non-blocking for 500+ pages)
   useEffect(() => {
@@ -462,162 +558,225 @@ export function ReaderView({
 
   const indexPct = totalPages > 0 ? Math.min(100, Math.round((indexingPage / totalPages) * 100)) : 0;
 
+  const renderZoomControls = (inputId: string, showFitLabel: boolean) => (
+    <div
+      role="group"
+      aria-label="Zoom controls"
+      className="flex items-center gap-1"
+    >
+      <button
+        type="button"
+        disabled={scale <= MIN_ZOOM}
+        onClick={handleZoomOut}
+        aria-label="Zoom out"
+        title="Zoom out (Ctrl/Cmd -)"
+        className="p-1.5 rounded-lg text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-35 disabled:pointer-events-none min-h-[32px] min-w-[32px] flex items-center justify-center"
+      >
+        <ZoomOut className="w-4 h-4" />
+      </button>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          commitZoomInput();
+          (e.currentTarget.querySelector('input') as HTMLInputElement | null)?.blur();
+        }}
+        className="flex items-center"
+      >
+        <label htmlFor={inputId} className="sr-only">
+          Custom zoom percentage
+        </label>
+        <input
+          id={inputId}
+          type="text"
+          inputMode="numeric"
+          value={zoomInput}
+          onChange={(e) => setZoomInput(e.target.value)}
+          onFocus={(e) => e.currentTarget.select()}
+          onBlur={commitZoomInput}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              setZoomInput(`${Math.round(scale * 100)}%`);
+              e.currentTarget.blur();
+            }
+          }}
+          aria-label="Zoom percentage"
+          title="Enter custom zoom percentage (40%–300%)"
+          className="font-mono-tabular text-xs w-[54px] text-center rounded border border-[#E5E3DC] dark:border-[#2E2C28] bg-[#F8F7F4] dark:bg-[#141413] text-[#1C1B18] dark:text-[#ECEAE4] py-1 focus:outline-none focus:border-[#1B5E63] dark:focus:border-[#5EB5BC]"
+        />
+      </form>
+      <button
+        type="button"
+        disabled={scale >= MAX_ZOOM}
+        onClick={handleZoomIn}
+        aria-label="Zoom in"
+        title="Zoom in (Ctrl/Cmd +)"
+        className="p-1.5 rounded-lg text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-35 disabled:pointer-events-none min-h-[32px] min-w-[32px] flex items-center justify-center"
+      >
+        <ZoomIn className="w-4 h-4" />
+      </button>
+      <button
+        type="button"
+        onClick={handleFitToWidth}
+        aria-pressed={fitToWidth}
+        aria-label="Fit to width"
+        title="Fit page to width (Ctrl/Cmd 0)"
+        className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap min-h-[32px] ${
+          fitToWidth
+            ? 'bg-[#1B5E63]/10 text-[#1B5E63] dark:bg-[#5EB5BC]/15 dark:text-[#5EB5BC] border border-[#1B5E63]/30 dark:border-[#5EB5BC]/35'
+            : 'text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] hover:bg-black/5 dark:hover:bg-white/5 border border-transparent'
+        }`}
+      >
+        <MoveHorizontal className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+        <span className={showFitLabel ? 'inline' : 'hidden xl:inline'}>Fit</span>
+      </button>
+    </div>
+  );
+
   return (
     <div className="flex-1 flex flex-col min-h-0 overflow-hidden bg-[#EFEDE8] dark:bg-[#111110]">
-      {/* Compact Contextual Reader Bar (48px mobile height) */}
-      <div className="no-print shrink-0 h-12 sm:h-13 border-b border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] px-2 sm:px-4 flex items-center justify-between gap-2 z-20">
-        <div className="flex items-center gap-1.5 sm:gap-3 min-w-0">
-          <button
-            type="button"
-            onClick={onBack}
-            aria-label="Back to library"
-            className="p-2 rounded-lg text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] hover:bg-black/5 dark:hover:bg-white/5 shrink-0 min-h-[40px] min-w-[40px] flex items-center justify-center"
-          >
-            <ArrowLeft className="w-4 h-4" />
-          </button>
-          <span className="hidden sm:inline font-display text-sm sm:text-base font-semibold text-[#1C1B18] dark:text-[#ECEAE4] truncate max-w-[160px] md:max-w-[260px]">
-            {doc.title}
-          </span>
-          {indexingPage > 0 && indexingPage < totalPages && (
-            <span className="hidden lg:inline text-[11px] font-mono-tabular text-[#62605A] dark:text-[#9A968C] whitespace-nowrap">
-              Indexing {indexPct}%
+      {/* Compact Contextual Reader Header Toolbar */}
+      <header className="no-print shrink-0 border-b border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] z-20">
+        <div className="h-12 sm:h-13 px-2 sm:px-4 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={onBack}
+              aria-label="Back to library"
+              className="p-2 rounded-lg text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] hover:bg-black/5 dark:hover:bg-white/5 shrink-0 min-h-[40px] min-w-[40px] flex items-center justify-center"
+            >
+              <ArrowLeft className="w-4 h-4" />
+            </button>
+            <span className="hidden sm:inline font-display text-sm sm:text-base font-semibold text-[#1C1B18] dark:text-[#ECEAE4] truncate max-w-[140px] lg:max-w-[240px]">
+              {doc.title}
             </span>
-          )}
-        </div>
-
-        {/* Center page jumper with Prev/Next turn buttons & desktop zoom */}
-        <div className="flex items-center gap-1 sm:gap-3 shrink-0">
-          <div className="flex items-center gap-0.5 sm:gap-1">
-            <button
-              type="button"
-              disabled={currentPage <= 1}
-              onClick={() => jumpToPage(currentPage - 1)}
-              aria-label="Previous page"
-              title="Previous page (Left arrow)"
-              className="p-1.5 rounded-lg text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-35 disabled:pointer-events-none min-h-[36px] min-w-[30px] flex items-center justify-center"
-            >
-              <ChevronLeft className="w-4 h-4" />
-            </button>
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                const parsed = Number.parseInt(pageInput, 10);
-                if (Number.isFinite(parsed)) jumpToPage(parsed);
-              }}
-              className="flex items-center gap-1 text-xs font-mono-tabular text-[#62605A] dark:text-[#9A968C]"
-            >
-              <label htmlFor="reader-page-input" className="sr-only">
-                Page number
-              </label>
-              <input
-                id="reader-page-input"
-                type="text"
-                inputMode="numeric"
-                value={pageInput}
-                onChange={(e) => setPageInput(e.target.value)}
-                className="w-9 sm:w-10 text-center rounded border border-[#E5E3DC] dark:border-[#2E2C28] bg-[#F8F7F4] dark:bg-[#141413] text-[#1C1B18] dark:text-[#ECEAE4] py-1 text-xs"
-              />
-              <span className="whitespace-nowrap">/ {totalPages}</span>
-            </form>
-            <button
-              type="button"
-              disabled={currentPage >= totalPages}
-              onClick={() => jumpToPage(currentPage + 1)}
-              aria-label="Next page"
-              title="Next page (Right arrow)"
-              className="p-1.5 rounded-lg text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-35 disabled:pointer-events-none min-h-[36px] min-w-[30px] flex items-center justify-center"
-            >
-              <ChevronRight className="w-4 h-4" />
-            </button>
+            {indexingPage > 0 && indexingPage < totalPages && (
+              <span className="hidden 2xl:inline text-[11px] font-mono-tabular text-[#62605A] dark:text-[#9A968C] whitespace-nowrap">
+                Indexing {indexPct}%
+              </span>
+            )}
           </div>
 
-          <div className="hidden md:flex items-center gap-1 border-l border-[#E5E3DC] dark:border-[#2E2C28] pl-3">
-            <button
-              type="button"
-              onClick={() => setScale((s) => Math.max(0.45, Number((s - 0.15).toFixed(2))))}
-              aria-label="Zoom out"
-              className="p-1.5 rounded text-[#62605A] dark:text-[#9A968C] hover:bg-black/5 dark:hover:bg-white/5"
-            >
-              <Minus className="w-3.5 h-3.5" />
-            </button>
-            <span className="font-mono-tabular text-xs w-11 text-center text-[#1C1B18] dark:text-[#ECEAE4]">
-              {Math.round(scale * 100)}%
-            </span>
-            <button
-              type="button"
-              onClick={() => setScale((s) => Math.min(2.6, Number((s + 0.15).toFixed(2))))}
-              aria-label="Zoom in"
-              className="p-1.5 rounded text-[#62605A] dark:text-[#9A968C] hover:bg-black/5 dark:hover:bg-white/5"
-            >
-              <Plus className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        </div>
+          {/* Center page jumper with Prev/Next turn buttons & desktop zoom controls */}
+          <div className="flex items-center gap-1 sm:gap-3 shrink-0">
+            <div className="flex items-center gap-0.5 sm:gap-1">
+              <button
+                type="button"
+                disabled={currentPage <= 1}
+                onClick={() => jumpToPage(currentPage - 1)}
+                aria-label="Previous page"
+                title="Previous page (Left arrow)"
+                className="p-1.5 rounded-lg text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-35 disabled:pointer-events-none min-h-[36px] min-w-[30px] flex items-center justify-center"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const parsed = Number.parseInt(pageInput, 10);
+                  if (Number.isFinite(parsed)) jumpToPage(parsed);
+                }}
+                className="flex items-center gap-1 text-xs font-mono-tabular text-[#62605A] dark:text-[#9A968C]"
+              >
+                <label htmlFor="reader-page-input" className="sr-only">
+                  Page number
+                </label>
+                <input
+                  id="reader-page-input"
+                  type="text"
+                  inputMode="numeric"
+                  value={pageInput}
+                  onChange={(e) => setPageInput(e.target.value)}
+                  className="w-9 sm:w-10 text-center rounded border border-[#E5E3DC] dark:border-[#2E2C28] bg-[#F8F7F4] dark:bg-[#141413] text-[#1C1B18] dark:text-[#ECEAE4] py-1 text-xs"
+                />
+                <span className="whitespace-nowrap">/ {totalPages}</span>
+              </form>
+              <button
+                type="button"
+                disabled={currentPage >= totalPages}
+                onClick={() => jumpToPage(currentPage + 1)}
+                aria-label="Next page"
+                title="Next page (Right arrow)"
+                className="p-1.5 rounded-lg text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-35 disabled:pointer-events-none min-h-[36px] min-w-[30px] flex items-center justify-center"
+              >
+                <ChevronRight className="w-4 h-4" />
+              </button>
+            </div>
 
-        {/* Right contextual actions */}
-        <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
-          <button
-            type="button"
-            onClick={() => onToggleBookmark(doc.id, currentPage)}
-            aria-pressed={currentBookmarked}
-            aria-label={currentBookmarked ? `Remove bookmark on page ${currentPage}` : `Bookmark page ${currentPage}`}
-            title={currentBookmarked ? 'Remove bookmark (B)' : 'Bookmark page (B)'}
-            className={`p-2 rounded-lg transition-colors min-h-[40px] min-w-[40px] flex items-center justify-center ${
-              currentBookmarked
-                ? 'text-[#1B5E63] dark:text-[#5EB5BC] bg-[#1B5E63]/10 dark:bg-[#5EB5BC]/15'
-                : 'text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] hover:bg-black/5 dark:hover:bg-white/5'
-            }`}
-          >
-            <Bookmark className="w-4 h-4" fill={currentBookmarked ? 'currentColor' : 'none'} />
-          </button>
-          {pdfHandle && (
+            <div className="hidden md:flex items-center border-l border-[#E5E3DC] dark:border-[#2E2C28] pl-3">
+              {renderZoomControls('reader-zoom-input-desktop', false)}
+            </div>
+          </div>
+
+          {/* Right contextual actions */}
+          <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
             <button
               type="button"
-              onClick={() => setOcrOpen((o) => !o)}
-              aria-pressed={ocrOpen}
-              aria-label="Scan text with OCR"
-              title="Extract text from scanned page (OCR)"
-              className={`sm:hidden p-2 rounded-lg transition-colors min-h-[40px] min-w-[40px] flex items-center justify-center ${
-                ocrOpen
+              onClick={() => onToggleBookmark(doc.id, currentPage)}
+              aria-pressed={currentBookmarked}
+              aria-label={currentBookmarked ? `Remove bookmark on page ${currentPage}` : `Bookmark page ${currentPage}`}
+              title={currentBookmarked ? 'Remove bookmark (B)' : 'Bookmark page (B)'}
+              className={`p-2 rounded-lg transition-colors min-h-[40px] min-w-[40px] flex items-center justify-center ${
+                currentBookmarked
                   ? 'text-[#1B5E63] dark:text-[#5EB5BC] bg-[#1B5E63]/10 dark:bg-[#5EB5BC]/15'
                   : 'text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] hover:bg-black/5 dark:hover:bg-white/5'
               }`}
             >
-              <ScanText className="w-4 h-4" />
+              <Bookmark className="w-4 h-4" fill={currentBookmarked ? 'currentColor' : 'none'} />
             </button>
-          )}
-          <button
-            type="button"
-            onClick={onOpenSearch}
-            aria-label="Search document and notes"
-            className="p-2 rounded-lg text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] hover:bg-black/5 dark:hover:bg-white/5 min-h-[40px] min-w-[40px] flex items-center justify-center"
-          >
-            <Search className="w-4 h-4" />
-          </button>
-          {blob && (
+            {pdfHandle && (
+              <button
+                type="button"
+                onClick={() => setOcrOpen((o) => !o)}
+                aria-pressed={ocrOpen}
+                aria-label="Scan text with OCR"
+                title="Extract text from scanned page (OCR)"
+                className={`sm:hidden p-2 rounded-lg transition-colors min-h-[40px] min-w-[40px] flex items-center justify-center ${
+                  ocrOpen
+                    ? 'text-[#1B5E63] dark:text-[#5EB5BC] bg-[#1B5E63]/10 dark:bg-[#5EB5BC]/15'
+                    : 'text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] hover:bg-black/5 dark:hover:bg-white/5'
+                }`}
+              >
+                <ScanText className="w-4 h-4" />
+              </button>
+            )}
             <button
               type="button"
-              onClick={onOpenPrint}
-              aria-label="Print or export page range"
-              className="hidden sm:flex p-2 rounded-lg text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] hover:bg-black/5 dark:hover:bg-white/5 min-h-[40px] min-w-[40px] items-center justify-center"
+              onClick={onOpenSearch}
+              aria-label="Search document and notes"
+              className="p-2 rounded-lg text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] hover:bg-black/5 dark:hover:bg-white/5 min-h-[40px] min-w-[40px] flex items-center justify-center"
             >
-              <Printer className="w-4 h-4" />
+              <Search className="w-4 h-4" />
             </button>
-          )}
-          <button
-            type="button"
-            onClick={() => setSidebarOpen((o) => !o)}
-            aria-label={sidebarOpen ? 'Hide notes and bookmarks panel' : 'Show notes and bookmarks panel'}
-            className={`p-2 rounded-lg transition-colors min-h-[40px] min-w-[40px] flex items-center justify-center ${
-              sidebarOpen
-                ? 'text-[#1B5E63] dark:text-[#5EB5BC] bg-[#1B5E63]/10 dark:bg-[#5EB5BC]/15'
-                : 'text-[#62605A] dark:text-[#9A968C] hover:bg-black/5 dark:hover:bg-white/5'
-            }`}
-          >
-            <PanelRight className="w-4 h-4" />
-          </button>
+            {blob && (
+              <button
+                type="button"
+                onClick={onOpenPrint}
+                aria-label="Print or export page range"
+                className="hidden sm:flex p-2 rounded-lg text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] hover:bg-black/5 dark:hover:bg-white/5 min-h-[40px] min-w-[40px] items-center justify-center"
+              >
+                <Printer className="w-4 h-4" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setSidebarOpen((o) => !o)}
+              aria-label={sidebarOpen ? 'Hide notes and bookmarks panel' : 'Show notes and bookmarks panel'}
+              className={`p-2 rounded-lg transition-colors min-h-[40px] min-w-[40px] flex items-center justify-center ${
+                sidebarOpen
+                  ? 'text-[#1B5E63] dark:text-[#5EB5BC] bg-[#1B5E63]/10 dark:bg-[#5EB5BC]/15'
+                  : 'text-[#62605A] dark:text-[#9A968C] hover:bg-black/5 dark:hover:bg-white/5'
+              }`}
+            >
+              <PanelRight className="w-4 h-4" />
+            </button>
+          </div>
         </div>
-      </div>
+
+        {/* Compact mobile zoom strip inside the header toolbar */}
+        <div className="flex md:hidden items-center justify-center h-9 px-2 border-t border-[#E5E3DC] dark:border-[#2E2C28] bg-[#F8F7F4] dark:bg-[#181715]">
+          {renderZoomControls('reader-zoom-input-mobile', true)}
+        </div>
+      </header>
 
       {/* Desktop Annotation Toolbar (hidden on mobile — bottom thumb bar handles mobile) */}
       <div className="no-print hidden sm:flex shrink-0 h-11 border-b border-[#E5E3DC] dark:border-[#2E2C28] bg-[#F8F7F4] dark:bg-[#181715] px-4 items-center justify-between gap-4 z-10">
@@ -764,7 +923,7 @@ export function ReaderView({
                 PDF file not stored on this device
               </h2>
               <p className="mt-2 text-sm text-[#62605A] dark:text-[#9A968C] leading-relaxed">
-                Your {activeAnnotations.length} synced notes and highlights are already available in the side panel. Download the {formatBytes(doc.sizeBytes)} PDF from your private GitHub repository when on Wi-Fi.
+                Your {activeAnnotations.length} synced notes and highlights are already available in the side panel. Download the {formatBytes(doc.sizeBytes)} PDF from your Google Drive (FolioSync PDFs/) folder when on Wi-Fi.
               </p>
               <button
                 type="button"

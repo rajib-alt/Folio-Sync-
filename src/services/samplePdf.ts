@@ -121,7 +121,7 @@ const SAMPLE_PAGES: SamplePageContent[] = [
     eyebrow: 'Appendix B · Field Sync',
     title: 'Offline Study & Print Workflow',
     paragraphs: [
-      'Store heavy PDF books once on Wi-Fi inside your local device library and private PDF GitHub repository. During field trips on mobile data, sync only lightweight JSON notes and highlight coordinates.',
+      'Store heavy PDF books once on Wi-Fi inside your local device library and Google Drive (FolioSync PDFs/). During field trips on mobile data, sync only lightweight JSON notes inside FolioSync PDFs/notes/.',
       'When preparing handouts or reading packets, open Print & Export and enter a focused range such as 2–5 or 1, 4, 8–10 to burn your annotations directly into a crisp printable PDF.',
     ],
     accent: [0.106, 0.369, 0.388],

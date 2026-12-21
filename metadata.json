@@ -1,6 +1,6 @@
 {
   "name": "FolioSync",
-  "description": "Offline-first PDF reader, photo-PDF annotator, instant full-text & note searcher, and range PDF exporter with private GitHub repository sync.",
+  "description": "Offline-first PDF reader, photo-PDF annotator, instant full-text & note searcher, and range PDF exporter with private Google Drive sync.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

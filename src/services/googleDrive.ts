@@ -1,18 +1,36 @@
-import type { DrivePdfFile, DriveQuotaInfo, PdfDocumentMeta } from '../types';
+import type {
+  AnnotationRecord,
+  BookmarkEntry,
+  DriveNoteFile,
+  DrivePdfFile,
+  DriveQuotaInfo,
+  PdfDocumentMeta,
+} from '../types';
 import {
   DRIVE_FOLDER_MIME,
   DRIVE_FOLDER_NAME,
+  DRIVE_JSON_MIME,
+  DRIVE_NOTES_FOLDER_NAME,
   DRIVE_PDF_MIME,
   DRIVE_UPLOAD_CHUNK_BYTES,
   buildContentRangeHeader,
+  buildDriveNoteSidecar,
   buildFolderSearchQuery,
+  buildNoteFileName,
+  buildNoteFileSearchQuery,
+  buildNotesFolderSearchQuery,
+  buildNotesListQuery,
   buildPdfListQuery,
   computeUploadProgress,
   mapRawDriveFile,
+  mapRawDriveNoteFile,
+  mergeBookmarkSets,
+  parseDriveNoteSidecar,
   parseDriveQuota,
   parseResumableRangeEnd,
   sanitizeDriveFileName,
 } from '../utils/googleDriveUtils';
+import { mergeAnnotationSets } from '../utils/syncMerge';
 
 const DRIVE_API = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3';
@@ -55,27 +73,39 @@ export async function fetchDriveQuota(token: string): Promise<DriveQuotaInfo> {
   return parseDriveQuota(data);
 }
 
+async function verifyFolderId(
+  token: string,
+  folderId: string | undefined,
+  expectedParentId?: string
+): Promise<string | null> {
+  if (!folderId) return null;
+  const checkRes = await fetch(
+    `${DRIVE_API}/files/${encodeURIComponent(folderId)}?fields=id,name,trashed,mimeType,parents`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  if (checkRes.status === 401) throw new DriveAuthError();
+  if (!checkRes.ok) return null;
+  const existing = (await checkRes.json()) as {
+    id?: string;
+    trashed?: boolean;
+    mimeType?: string;
+    parents?: string[];
+  };
+  if (!existing.id || existing.trashed || existing.mimeType !== DRIVE_FOLDER_MIME) {
+    return null;
+  }
+  if (expectedParentId && !existing.parents?.includes(expectedParentId)) {
+    return null;
+  }
+  return existing.id;
+}
+
 export async function findOrCreateFolioSyncFolder(
   token: string,
   cachedFolderId?: string
 ): Promise<string> {
-  if (cachedFolderId) {
-    const checkRes = await fetch(
-      `${DRIVE_API}/files/${encodeURIComponent(cachedFolderId)}?fields=id,name,trashed,mimeType`,
-      { headers: { Authorization: `Bearer ${token}` } }
-    );
-    if (checkRes.status === 401) throw new DriveAuthError();
-    if (checkRes.ok) {
-      const existing = (await checkRes.json()) as {
-        id?: string;
-        trashed?: boolean;
-        mimeType?: string;
-      };
-      if (existing.id && !existing.trashed && existing.mimeType === DRIVE_FOLDER_MIME) {
-        return existing.id;
-      }
-    }
-  }
+  const valid = await verifyFolderId(token, cachedFolderId);
+  if (valid) return valid;
 
   const query = encodeURIComponent(buildFolderSearchQuery(DRIVE_FOLDER_NAME));
   const searchRes = await fetch(
@@ -106,6 +136,47 @@ export async function findOrCreateFolioSyncFolder(
   return created.id;
 }
 
+/**
+ * Finds or creates the `notes` subfolder strictly inside the `FolioSync PDFs` folder.
+ */
+export async function findOrCreateNotesFolder(
+  token: string,
+  pdfFolderId: string,
+  cachedNotesFolderId?: string
+): Promise<string> {
+  const valid = await verifyFolderId(token, cachedNotesFolderId, pdfFolderId);
+  if (valid) return valid;
+
+  const query = encodeURIComponent(buildNotesFolderSearchQuery(pdfFolderId));
+  const searchRes = await fetch(
+    `${DRIVE_API}/files?q=${query}&fields=files(id,name)&pageSize=5`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  await assertOk(searchRes, 'Could not search notes folder in Google Drive');
+  const searchData = (await searchRes.json()) as { files?: Array<{ id?: string }> };
+  const foundId = searchData.files?.[0]?.id;
+  if (foundId) return foundId;
+
+  const createRes = await fetch(`${DRIVE_API}/files?fields=id`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      name: DRIVE_NOTES_FOLDER_NAME,
+      mimeType: DRIVE_FOLDER_MIME,
+      parents: [pdfFolderId],
+    }),
+  });
+  await assertOk(createRes, 'Could not create notes folder inside FolioSync PDFs');
+  const created = (await createRes.json()) as { id?: string };
+  if (!created.id) {
+    throw new Error('Google Drive did not return a notes folder ID.');
+  }
+  return created.id;
+}
+
 export async function listDrivePdfs(
   token: string,
   folderId?: string
@@ -124,6 +195,188 @@ export async function listDrivePdfs(
     if (file) mapped.push(file);
   }
   return mapped;
+}
+
+export async function listDriveNoteFiles(
+  token: string,
+  notesFolderId: string
+): Promise<DriveNoteFile[]> {
+  const query = encodeURIComponent(buildNotesListQuery(notesFolderId));
+  const fields = encodeURIComponent('files(id,name,size,modifiedTime,appProperties)');
+  const res = await fetch(
+    `${DRIVE_API}/files?q=${query}&fields=${fields}&orderBy=modifiedTime%20desc&pageSize=200`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  await assertOk(res, 'Could not list notes files from Google Drive');
+  const data = (await res.json()) as { files?: Array<Record<string, unknown>> };
+  const mapped: DriveNoteFile[] = [];
+  for (const item of data.files || []) {
+    const file = mapRawDriveNoteFile(item);
+    if (file) mapped.push(file);
+  }
+  return mapped;
+}
+
+async function uploadJsonMultipart(params: {
+  token: string;
+  fileName: string;
+  parentFolderId: string;
+  docId: string;
+  jsonString: string;
+  existingFileId?: string;
+}): Promise<{ id: string; modifiedTime?: string }> {
+  const boundary = `foliosync_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const metadata: Record<string, unknown> = {
+    name: params.fileName,
+    mimeType: DRIVE_JSON_MIME,
+    appProperties: {
+      folioDocId: params.docId,
+      folioKind: 'notes',
+    },
+  };
+  if (!params.existingFileId) {
+    metadata.parents = [params.parentFolderId];
+  }
+
+  const body =
+    `--${boundary}\r\n` +
+    `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+    `${JSON.stringify(metadata)}\r\n` +
+    `--${boundary}\r\n` +
+    `Content-Type: ${DRIVE_JSON_MIME}; charset=UTF-8\r\n\r\n` +
+    `${params.jsonString}\r\n` +
+    `--${boundary}--`;
+
+  const url = params.existingFileId
+    ? `${DRIVE_UPLOAD_API}/files/${encodeURIComponent(params.existingFileId)}?uploadType=multipart&fields=id,modifiedTime`
+    : `${DRIVE_UPLOAD_API}/files?uploadType=multipart&fields=id,modifiedTime`;
+
+  const res = await fetch(url, {
+    method: params.existingFileId ? 'PATCH' : 'POST',
+    headers: {
+      Authorization: `Bearer ${params.token}`,
+      'Content-Type': `multipart/related; boundary=${boundary}`,
+    },
+    body,
+  });
+  await assertOk(res, 'Could not save notes file to Google Drive');
+  const data = (await res.json()) as { id?: string; modifiedTime?: string };
+  if (!data.id) {
+    throw new Error('Google Drive did not return a notes file ID.');
+  }
+  return { id: data.id, modifiedTime: data.modifiedTime };
+}
+
+/**
+ * Conflict-safe Last-Write-Wins sync for a book's notes, highlights, ink marks,
+ * and bookmarks stored inside `FolioSync PDFs/notes/<docId>.notes.json`.
+ */
+export async function syncDocNotesOnDrive(params: {
+  token: string;
+  notesFolderId: string;
+  doc: PdfDocumentMeta;
+  localAnnotations: AnnotationRecord[];
+}): Promise<{
+  mergedAnnotations: AnnotationRecord[];
+  mergedBookmarks: BookmarkEntry[];
+  pushed: boolean;
+  fileId: string;
+  syncedAt: number;
+}> {
+  const { token, notesFolderId, doc, localAnnotations } = params;
+  const fileName = buildNoteFileName(doc.id);
+
+  // Locate existing notes file in FolioSync PDFs/notes/
+  let existingFileId: string | undefined = doc.driveNotesFileId;
+  if (existingFileId) {
+    const check = await fetch(
+      `${DRIVE_API}/files/${encodeURIComponent(existingFileId)}?fields=id,trashed,parents`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    if (check.status === 401) throw new DriveAuthError();
+    if (!check.ok) {
+      existingFileId = undefined;
+    } else {
+      const meta = (await check.json()) as { trashed?: boolean; parents?: string[] };
+      if (meta.trashed || !meta.parents?.includes(notesFolderId)) {
+        existingFileId = undefined;
+      }
+    }
+  }
+
+  if (!existingFileId) {
+    const q = encodeURIComponent(buildNoteFileSearchQuery(notesFolderId, doc.id));
+    const searchRes = await fetch(`${DRIVE_API}/files?q=${q}&fields=files(id,name)&pageSize=3`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    await assertOk(searchRes, 'Could not search notes file on Google Drive');
+    const searchData = (await searchRes.json()) as { files?: Array<{ id?: string }> };
+    existingFileId = searchData.files?.[0]?.id;
+  }
+
+  let remoteAnnotations: AnnotationRecord[] = [];
+  let remoteBookmarks: BookmarkEntry[] = [];
+  let remoteSnapshot = '';
+
+  if (existingFileId) {
+    const dlRes = await fetch(
+      `${DRIVE_API}/files/${encodeURIComponent(existingFileId)}?alt=media`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    await assertOk(dlRes, 'Could not read notes file from Google Drive');
+    try {
+      const rawJson = (await dlRes.json()) as unknown;
+      const parsed = parseDriveNoteSidecar(rawJson);
+      if (parsed) {
+        remoteAnnotations = parsed.annotations;
+        remoteBookmarks = parsed.bookmarks;
+        remoteSnapshot = JSON.stringify({
+          annotations: parsed.annotations,
+          bookmarks: parsed.bookmarks,
+        });
+      }
+    } catch {
+      // Malformed remote JSON; overwrite with valid merged local state
+      remoteSnapshot = '';
+    }
+  }
+
+  const mergedAnnotations = mergeAnnotationSets(localAnnotations, remoteAnnotations);
+  const mergedBookmarks = mergeBookmarkSets(doc.bookmarks || [], remoteBookmarks);
+  const mergedSnapshot = JSON.stringify({
+    annotations: mergedAnnotations,
+    bookmarks: mergedBookmarks,
+  });
+
+  const needsPush = !existingFileId || mergedSnapshot !== remoteSnapshot;
+  const now = Date.now();
+  let fileId = existingFileId || '';
+
+  if (needsPush) {
+    const sidecar = buildDriveNoteSidecar({
+      doc,
+      annotations: mergedAnnotations,
+      bookmarks: mergedBookmarks,
+      updatedAt: now,
+    });
+    const saved = await uploadJsonMultipart({
+      token,
+      fileName,
+      parentFolderId: notesFolderId,
+      docId: doc.id,
+      jsonString: JSON.stringify(sidecar),
+      existingFileId,
+    });
+    fileId = saved.id;
+  }
+
+  return {
+    mergedAnnotations,
+    mergedBookmarks,
+    pushed: needsPush,
+    fileId,
+    syncedAt: now,
+  };
 }
 
 /**

@@ -3,17 +3,27 @@ import assert from 'node:assert/strict';
 import {
   DRIVE_UPLOAD_CHUNK_BYTES,
   buildContentRangeHeader,
+  buildDriveNoteSidecar,
   buildFolderSearchQuery,
+  buildNoteFileName,
+  buildNoteFileSearchQuery,
+  buildNotesFolderSearchQuery,
+  buildNotesListQuery,
   buildPdfListQuery,
+  computeDriveSyncSummary,
   computeQuotaPercent,
   computeUploadProgress,
   escapeDriveQueryValue,
   mapRawDriveFile,
+  mapRawDriveNoteFile,
+  mergeBookmarkSets,
+  parseDriveNoteSidecar,
   parseDriveQuota,
   parseResumableRangeEnd,
   sanitizeDriveFileName,
   titleFromDriveFileName,
 } from './googleDriveUtils';
+import type { AnnotationRecord, PdfDocumentMeta, SyncConfig } from '../types';
 
 test('DRIVE_UPLOAD_CHUNK_BYTES is a multiple of 256 KiB', () => {
   assert.equal(DRIVE_UPLOAD_CHUNK_BYTES % (256 * 1024), 0);
@@ -85,4 +95,154 @@ test('parseDriveQuota and computeQuotaPercent handle string values', () => {
   assert.equal(quota.usageInDriveBytes, 3221225472);
   assert.equal(quota.email, 'reader@example.com');
   assert.equal(computeQuotaPercent(quota), 25);
+});
+
+test('nested notes folder and note file query helpers build safe Drive queries', () => {
+  assert.equal(
+    buildNotesFolderSearchQuery('pdf_folder_1'),
+    "'pdf_folder_1' in parents and name = 'notes' and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+  );
+  assert.equal(
+    buildNotesListQuery('notes_folder_1'),
+    "'notes_folder_1' in parents and mimeType = 'application/json' and trashed = false"
+  );
+  assert.equal(buildNoteFileName('doc:abc/123'), 'doc_abc_123.notes.json');
+  assert.equal(
+    buildNoteFileSearchQuery('notes_folder_1', 'doc_123'),
+    "'notes_folder_1' in parents and name = 'doc_123.notes.json' and trashed = false"
+  );
+});
+
+test('mapRawDriveNoteFile maps valid JSON note entries and rejects missing fields', () => {
+  const mapped = mapRawDriveNoteFile({
+    id: 'n1',
+    name: 'doc_1.notes.json',
+    size: '2048',
+    modifiedTime: '2026-12-20T12:00:00Z',
+    appProperties: { folioDocId: 'doc_1' },
+  });
+  assert.deepEqual(mapped, {
+    id: 'n1',
+    name: 'doc_1.notes.json',
+    sizeBytes: 2048,
+    modifiedTime: '2026-12-20T12:00:00Z',
+    appDocId: 'doc_1',
+  });
+  assert.equal(mapRawDriveNoteFile({ id: 'n2', name: '' }), null);
+});
+
+test('mergeBookmarkSets keeps latest per page and fills missing labels on ties', () => {
+  const merged = mergeBookmarkSets(
+    [
+      { page: 5, label: '', createdAt: 10 },
+      { page: 2, label: 'Intro', createdAt: 5 },
+    ],
+    [
+      { page: 5, label: 'Key theorem', createdAt: 10 },
+      { page: 2, label: 'Updated Intro', createdAt: 20 },
+      { page: 9, label: 'Summary', createdAt: 15 },
+    ]
+  );
+  assert.deepEqual(merged, [
+    { page: 2, label: 'Updated Intro', createdAt: 20 },
+    { page: 5, label: 'Key theorem', createdAt: 10 },
+    { page: 9, label: 'Summary', createdAt: 15 },
+  ]);
+});
+
+test('buildDriveNoteSidecar and parseDriveNoteSidecar round-trip cleanly', () => {
+  const doc: PdfDocumentMeta = {
+    id: 'doc_9',
+    title: 'Algebra',
+    fileName: 'algebra.pdf',
+    sizeBytes: 5000,
+    pageCount: 20,
+    lastPage: 3,
+    lastOpenedAt: 100,
+    createdAt: 100,
+    updatedAt: 100,
+    hasLocalFile: true,
+    indexedPages: 5,
+  };
+  const anns: AnnotationRecord[] = [
+    {
+      id: 'a1',
+      docId: 'doc_9',
+      page: 3,
+      type: 'note',
+      color: 'amber',
+      opacity: 1,
+      title: 'Quadratics',
+      content: 'Discriminant rule',
+      createdAt: 1,
+      updatedAt: 2,
+    },
+  ];
+  const sidecar = buildDriveNoteSidecar({
+    doc,
+    annotations: anns,
+    bookmarks: [{ page: 7, label: 'Ch 2', createdAt: 5 }, { page: 2, label: 'Ch 1', createdAt: 4 }],
+    updatedAt: 999,
+  });
+  const parsed = parseDriveNoteSidecar(JSON.parse(JSON.stringify(sidecar)));
+  assert.ok(parsed);
+  assert.equal(parsed.docId, 'doc_9');
+  assert.equal(parsed.bookmarks[0].page, 2);
+  assert.equal(parsed.annotations[0].title, 'Quadratics');
+  assert.equal(parseDriveNoteSidecar({ invalid: true }), null);
+});
+
+test('computeDriveSyncSummary aggregates live Drive PDF and notes/ folder sizes', () => {
+  const docs: PdfDocumentMeta[] = [
+    {
+      id: 'd1',
+      title: 'Atlas',
+      fileName: 'atlas.pdf',
+      sizeBytes: 2048,
+      pageCount: 12,
+      lastPage: 1,
+      lastOpenedAt: 1,
+      createdAt: 1,
+      updatedAt: 1,
+      hasLocalFile: true,
+      driveFileId: 'drv_1',
+      notesSyncedAt: 100,
+      indexedPages: 12,
+    },
+  ];
+  const cfg: SyncConfig = {
+    pagesRepo: 'foliosync-app',
+    notesOnlySync: true,
+    pausePdfOnCellular: true,
+    lastSyncedPushedFiles: 1,
+  };
+  const live = computeDriveSyncSummary({
+    config: cfg,
+    documents: docs,
+    driveFiles: [
+      { id: 'drv_1', name: 'atlas.pdf', title: 'atlas', sizeBytes: 512 * 1024, mimeType: 'application/pdf' },
+    ],
+    driveNoteFiles: [
+      { id: 'n_1', name: 'd1.notes.json', sizeBytes: 4 * 1024 },
+      { id: 'n_2', name: 'd2.notes.json', sizeBytes: 2 * 1024 },
+    ],
+  });
+  assert.equal(live.hasVerifiedSize, true);
+  assert.equal(live.pdfFolderBytes, 512 * 1024);
+  assert.equal(live.notesFolderBytes, 6 * 1024);
+  assert.equal(live.totalStoredBytes, 518 * 1024);
+  assert.equal(live.syncedPdfFiles, 1);
+  assert.equal(live.syncedNoteFiles, 2);
+  assert.equal(live.totalSyncedFiles, 3);
+  assert.equal(live.pushedNoteFiles, 1);
+  assert.equal(live.localLibraryBytes, 2048);
+
+  const fallback = computeDriveSyncSummary({
+    config: { ...cfg, drivePdfSizeBytes: undefined, driveNotesSizeBytes: undefined },
+    documents: docs,
+  });
+  assert.equal(fallback.hasVerifiedSize, false);
+  assert.equal(fallback.totalStoredBytes, 2048);
+  assert.equal(fallback.syncedPdfFiles, 1);
+  assert.equal(fallback.syncedNoteFiles, 1);
 });

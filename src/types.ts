@@ -81,14 +81,10 @@ export interface PdfDocumentMeta {
   isSample?: boolean;
   /** True when binary exists locally in IndexedDB */
   hasLocalFile: boolean;
-  /** True when binary exists in remote GitHub PDF repo */
-  hasRemotePdf?: boolean;
-  /** If stored as split chunks in GitHub PDF repo (>25MB files) */
-  remoteChunked?: boolean;
-  remoteChunkCount?: number;
-  remotePath?: string;
-  /** Google Drive file ID when PDF is stored in Google Drive */
+  /** Google Drive file ID when PDF is stored in FolioSync PDFs/ on Google Drive */
   driveFileId?: string;
+  /** Google Drive file ID for this book's JSON sidecar in FolioSync PDFs/notes/ */
+  driveNotesFileId?: string;
   /** Google Drive modified time (ISO) for reference */
   driveModifiedAt?: string;
   /** Number of pages whose text layer has been extracted & cached */
@@ -97,7 +93,7 @@ export interface PdfDocumentMeta {
   tags?: string[];
   /** Quick page bookmarks for this document */
   bookmarks?: BookmarkEntry[];
-  /** Timestamp when notes sidecar was last synced with GitHub */
+  /** Timestamp when notes sidecar was last synced with Google Drive */
   notesSyncedAt?: number;
   /** Accumulated active reading time in milliseconds */
   readingTimeMs?: number;
@@ -126,26 +122,20 @@ export interface SearchResult {
   color?: AnnotationColor;
 }
 
-export type PdfStorageProvider = 'github' | 'gdrive';
-
 export interface SyncConfig {
-  githubOwner: string;
-  notesRepo: string;
-  pdfRepo: string;
+  /** Optional repository name used only for the GitHub Pages static deploy workflow snippet */
   pagesRepo: string;
-  branch: string;
-  rememberToken: boolean;
   /** Default true: only sync lightweight notes/highlights JSON automatically */
   notesOnlySync: boolean;
   /** Default true: never download/upload heavy PDFs on cellular / save-data */
   pausePdfOnCellular: boolean;
-  /** Preferred backend for heavy PDF storage ('github' or 'gdrive') */
-  pdfStorageProvider?: PdfStorageProvider;
   /** Cached Google Drive folder ID for FolioSync PDFs */
   driveFolderId?: string;
+  /** Cached Google Drive subfolder ID for FolioSync PDFs/notes */
+  driveNotesFolderId?: string;
   lastSyncedAt?: number;
-  notesRepoSizeBytes?: number;
-  pdfRepoSizeBytes?: number;
+  drivePdfSizeBytes?: number;
+  driveNotesSizeBytes?: number;
   lastSyncedNoteFiles?: number;
   lastSyncedPushedFiles?: number;
   lastSyncedPdfFiles?: number;
@@ -162,6 +152,24 @@ export interface DrivePdfFile {
   mimeType: string;
 }
 
+export interface DriveNoteFile {
+  id: string;
+  name: string;
+  sizeBytes: number;
+  modifiedTime?: string;
+  appDocId?: string;
+}
+
+export interface DriveNoteSidecar {
+  schemaVersion: 1;
+  docId: string;
+  title: string;
+  fileName: string;
+  updatedAt: number;
+  bookmarks: BookmarkEntry[];
+  annotations: AnnotationRecord[];
+}
+
 export interface DriveQuotaInfo {
   limitBytes: number;
   usageBytes: number;
@@ -173,18 +181,6 @@ export interface SyncQueueItem {
   docId: string;
   reason: 'annotation' | 'delete' | 'manual';
   queuedAt: number;
-}
-
-export interface RemotePdfEntry {
-  id: string;
-  name: string;
-  title: string;
-  path: string;
-  sizeBytes: number;
-  isChunked: boolean;
-  chunkCount?: number;
-  manifestPath?: string;
-  sha?: string;
 }
 
 export interface ExportOptions {
@@ -238,12 +234,7 @@ export const ANNOTATION_COLORS: Record<
 };
 
 export const DEFAULT_SYNC_CONFIG: SyncConfig = {
-  githubOwner: '',
-  notesRepo: 'foliosync-notes',
-  pdfRepo: 'foliosync-pdfs',
   pagesRepo: 'foliosync-app',
-  branch: 'main',
-  rememberToken: false,
   notesOnlySync: true,
   pausePdfOnCellular: true,
 };

@@ -1,7 +1,18 @@
-import type { DrivePdfFile, DriveQuotaInfo } from '../types';
+import type {
+  AnnotationRecord,
+  BookmarkEntry,
+  DriveNoteFile,
+  DriveNoteSidecar,
+  DrivePdfFile,
+  DriveQuotaInfo,
+  PdfDocumentMeta,
+  SyncConfig,
+} from '../types';
 
 export const DRIVE_FOLDER_NAME = 'FolioSync PDFs';
+export const DRIVE_NOTES_FOLDER_NAME = 'notes';
 export const DRIVE_PDF_MIME = 'application/pdf';
+export const DRIVE_JSON_MIME = 'application/json';
 export const DRIVE_FOLDER_MIME = 'application/vnd.google-apps.folder';
 
 /**
@@ -14,15 +25,38 @@ export function escapeDriveQueryValue(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 }
 
-export function buildFolderSearchQuery(folderName = DRIVE_FOLDER_NAME): string {
+export function buildFolderSearchQuery(
+  folderName = DRIVE_FOLDER_NAME,
+  parentFolderId?: string
+): string {
   const escaped = escapeDriveQueryValue(folderName);
-  return `name = '${escaped}' and mimeType = '${DRIVE_FOLDER_MIME}' and trashed = false`;
+  const base = `name = '${escaped}' and mimeType = '${DRIVE_FOLDER_MIME}' and trashed = false`;
+  if (!parentFolderId) return base;
+  return `'${escapeDriveQueryValue(parentFolderId)}' in parents and ${base}`;
+}
+
+export function buildNotesFolderSearchQuery(pdfFolderId: string): string {
+  return buildFolderSearchQuery(DRIVE_NOTES_FOLDER_NAME, pdfFolderId);
 }
 
 export function buildPdfListQuery(folderId?: string): string {
   const base = `mimeType = '${DRIVE_PDF_MIME}' and trashed = false`;
   if (!folderId) return base;
   return `'${escapeDriveQueryValue(folderId)}' in parents and ${base}`;
+}
+
+export function buildNotesListQuery(notesFolderId: string): string {
+  return `'${escapeDriveQueryValue(notesFolderId)}' in parents and mimeType = '${DRIVE_JSON_MIME}' and trashed = false`;
+}
+
+export function buildNoteFileName(docId: string): string {
+  const safeId = docId.replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^_+|_+$/g, '') || 'doc';
+  return `${safeId}.notes.json`;
+}
+
+export function buildNoteFileSearchQuery(notesFolderId: string, docId: string): string {
+  const name = escapeDriveQueryValue(buildNoteFileName(docId));
+  return `'${escapeDriveQueryValue(notesFolderId)}' in parents and name = '${name}' and trashed = false`;
 }
 
 export function sanitizeDriveFileName(fileName: string): string {
@@ -98,6 +132,35 @@ export function mapRawDriveFile(raw: Record<string, unknown>): DrivePdfFile | nu
   };
 }
 
+export function mapRawDriveNoteFile(raw: Record<string, unknown>): DriveNoteFile | null {
+  const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+  const name = typeof raw.name === 'string' ? raw.name.trim() : '';
+  if (!id || !name) return null;
+
+  const rawSize = raw.size;
+  const parsedSize =
+    typeof rawSize === 'number'
+      ? rawSize
+      : typeof rawSize === 'string'
+        ? Number.parseInt(rawSize, 10)
+        : 0;
+  const sizeBytes = Number.isFinite(parsedSize) && parsedSize >= 0 ? parsedSize : 0;
+
+  const appProps =
+    raw.appProperties && typeof raw.appProperties === 'object'
+      ? (raw.appProperties as Record<string, unknown>)
+      : {};
+  const appDocId = typeof appProps.folioDocId === 'string' ? appProps.folioDocId : undefined;
+
+  return {
+    id,
+    name,
+    sizeBytes,
+    modifiedTime: typeof raw.modifiedTime === 'string' ? raw.modifiedTime : undefined,
+    appDocId,
+  };
+}
+
 export function parseDriveQuota(raw: {
   storageQuota?: {
     limit?: string | number;
@@ -121,4 +184,139 @@ export function parseDriveQuota(raw: {
 export function computeQuotaPercent(quota: DriveQuotaInfo): number {
   if (quota.limitBytes <= 0) return 0;
   return Math.max(0, Math.min(100, Math.round((quota.usageBytes / quota.limitBytes) * 100)));
+}
+
+export function mergeBookmarkSets(
+  local: BookmarkEntry[] = [],
+  remote: BookmarkEntry[] = []
+): BookmarkEntry[] {
+  const byPage = new Map<number, BookmarkEntry>();
+  for (const b of local) {
+    byPage.set(b.page, b);
+  }
+  for (const r of remote) {
+    const existing = byPage.get(r.page);
+    if (!existing) {
+      byPage.set(r.page, r);
+      continue;
+    }
+    if (r.createdAt > existing.createdAt) {
+      byPage.set(r.page, r);
+    } else if (r.createdAt === existing.createdAt && r.label && !existing.label) {
+      byPage.set(r.page, r);
+    }
+  }
+  return Array.from(byPage.values()).sort((a, b) => a.page - b.page);
+}
+
+export function buildDriveNoteSidecar(params: {
+  doc: PdfDocumentMeta;
+  annotations: AnnotationRecord[];
+  bookmarks: BookmarkEntry[];
+  updatedAt?: number;
+}): DriveNoteSidecar {
+  return {
+    schemaVersion: 1,
+    docId: params.doc.id,
+    title: params.doc.title,
+    fileName: params.doc.fileName,
+    updatedAt: params.updatedAt ?? Date.now(),
+    bookmarks: [...params.bookmarks].sort((a, b) => a.page - b.page),
+    annotations: params.annotations,
+  };
+}
+
+export function parseDriveNoteSidecar(raw: unknown): DriveNoteSidecar | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.docId !== 'string') return null;
+  const annotations = Array.isArray(obj.annotations)
+    ? (obj.annotations as AnnotationRecord[])
+    : [];
+  const bookmarks = Array.isArray(obj.bookmarks) ? (obj.bookmarks as BookmarkEntry[]) : [];
+  return {
+    schemaVersion: 1,
+    docId: obj.docId,
+    title: typeof obj.title === 'string' ? obj.title : '',
+    fileName: typeof obj.fileName === 'string' ? obj.fileName : '',
+    updatedAt: typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) ? obj.updatedAt : 0,
+    bookmarks,
+    annotations,
+  };
+}
+
+export interface DriveSyncSummary {
+  totalStoredBytes: number;
+  pdfFolderBytes: number | null;
+  notesFolderBytes: number | null;
+  hasVerifiedSize: boolean;
+  localLibraryBytes: number;
+  syncedNoteFiles: number;
+  pushedNoteFiles: number;
+  syncedPdfFiles: number;
+  totalSyncedFiles: number;
+}
+
+export function computeDriveSyncSummary(params: {
+  config: SyncConfig;
+  documents: PdfDocumentMeta[];
+  driveFiles?: DrivePdfFile[] | null;
+  driveNoteFiles?: DriveNoteFile[] | null;
+}): DriveSyncSummary {
+  const { config, documents, driveFiles, driveNoteFiles } = params;
+
+  const pdfFolderBytes = Array.isArray(driveFiles)
+    ? driveFiles.reduce((sum, f) => sum + Math.max(0, f.sizeBytes || 0), 0)
+    : typeof config.drivePdfSizeBytes === 'number' && Number.isFinite(config.drivePdfSizeBytes)
+      ? Math.max(0, config.drivePdfSizeBytes)
+      : null;
+
+  const notesFolderBytes = Array.isArray(driveNoteFiles)
+    ? driveNoteFiles.reduce((sum, f) => sum + Math.max(0, f.sizeBytes || 0), 0)
+    : typeof config.driveNotesSizeBytes === 'number' && Number.isFinite(config.driveNotesSizeBytes)
+      ? Math.max(0, config.driveNotesSizeBytes)
+      : null;
+
+  const hasVerifiedSize = pdfFolderBytes !== null || notesFolderBytes !== null;
+
+  const knownDriveDocBytes = documents
+    .filter((d) => Boolean(d.driveFileId))
+    .reduce((sum, d) => sum + Math.max(0, d.sizeBytes || 0), 0);
+
+  const totalStoredBytes = hasVerifiedSize
+    ? (pdfFolderBytes ?? 0) + (notesFolderBytes ?? 0)
+    : knownDriveDocBytes;
+
+  const localLibraryBytes = documents
+    .filter((d) => d.hasLocalFile)
+    .reduce((sum, d) => sum + Math.max(0, d.sizeBytes || 0), 0);
+
+  const docSyncedNoteCount = documents.filter((d) => Boolean(d.notesSyncedAt)).length;
+  const syncedNoteFiles = Array.isArray(driveNoteFiles)
+    ? driveNoteFiles.length
+    : typeof config.lastSyncedNoteFiles === 'number'
+      ? Math.max(config.lastSyncedNoteFiles, docSyncedNoteCount)
+      : docSyncedNoteCount;
+
+  const pushedNoteFiles =
+    typeof config.lastSyncedPushedFiles === 'number' ? Math.max(0, config.lastSyncedPushedFiles) : 0;
+
+  const docDrivePdfCount = documents.filter((d) => Boolean(d.driveFileId)).length;
+  const syncedPdfFiles = Array.isArray(driveFiles)
+    ? driveFiles.length
+    : typeof config.lastSyncedPdfFiles === 'number'
+      ? Math.max(config.lastSyncedPdfFiles, docDrivePdfCount)
+      : docDrivePdfCount;
+
+  return {
+    totalStoredBytes,
+    pdfFolderBytes,
+    notesFolderBytes,
+    hasVerifiedSize,
+    localLibraryBytes,
+    syncedNoteFiles,
+    pushedNoteFiles,
+    syncedPdfFiles,
+    totalSyncedFiles: syncedNoteFiles + syncedPdfFiles,
+  };
 }

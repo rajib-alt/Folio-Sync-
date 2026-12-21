@@ -36,7 +36,6 @@ interface FolioDB extends DBSchema {
 const DB_NAME = 'foliosync-db';
 const DB_VERSION = 1;
 const CONFIG_STORAGE_KEY = 'foliosync.syncConfig.v1';
-const TOKEN_STORAGE_KEY = 'foliosync.ghToken.v1';
 const THEME_STORAGE_KEY = 'foliosync.theme.v1';
 
 let dbPromise: Promise<IDBPDatabase<FolioDB>> | null = null;
@@ -245,26 +244,6 @@ export function persistSyncConfig(config: SyncConfig): void {
     localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(config));
   } catch {
     // Ignore storage quota errors
-  }
-}
-
-export function loadRememberedToken(): string {
-  try {
-    return localStorage.getItem(TOKEN_STORAGE_KEY) || '';
-  } catch {
-    return '';
-  }
-}
-
-export function persistRememberedToken(token: string, remember: boolean): void {
-  try {
-    if (remember && token.trim()) {
-      localStorage.setItem(TOKEN_STORAGE_KEY, token.trim());
-    } else {
-      localStorage.removeItem(TOKEN_STORAGE_KEY);
-    }
-  } catch {
-    // Ignore storage errors
   }
 }
 
