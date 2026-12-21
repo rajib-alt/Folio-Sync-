@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI } from '@google/genai';
@@ -285,14 +286,25 @@ async function startServer() {
 
   // Dev Vite middleware or static production build serving
   const isProd = process.env.NODE_ENV === 'production';
+  const httpServer = http.createServer(app);
   if (!isProd) {
+    // Keep HMR disabled during edits, while binding Vite's dev WS to httpServer so it
+    // never falls back to unreachable port 24678 in middlewareMode (Vite 8).
+    process.env.DISABLE_HMR = 'true';
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
+    app.all('/api/*', (_req: Request, res: Response) => {
+      res.status(404).json({ error: 'API endpoint not found.' });
+    });
     const distDir = path.resolve(__dirname, 'dist');
     if (fs.existsSync(distDir)) {
       app.use(express.static(distDir));
@@ -302,7 +314,7 @@ async function startServer() {
     }
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`FolioSync server listening on http://0.0.0.0:${PORT}`);
   });
 }
