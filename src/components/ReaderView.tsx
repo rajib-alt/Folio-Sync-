@@ -3,6 +3,8 @@ import {
   ArrowLeft,
   Bookmark,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   Download,
   Eraser,
@@ -115,6 +117,29 @@ export function ReaderView({
   const [indexingPage, setIndexingPage] = useState<number>(doc.indexedPages || 0);
   const [showMobileColors, setShowMobileColors] = useState(false);
 
+  // Page-turn layout & transition animation preferences
+  const [viewMode, setViewMode] = useState<'page' | 'scroll'>(() => {
+    try {
+      const saved = localStorage.getItem('foliosync.readerLayout.v1');
+      if (saved === 'scroll' || saved === 'page') return saved;
+    } catch {
+      // ignore
+    }
+    return 'page';
+  });
+  const [transitionStyle, setTransitionStyle] = useState<'slide' | 'fade'>(() => {
+    try {
+      const saved = localStorage.getItem('foliosync.readerTransition.v1');
+      if (saved === 'fade' || saved === 'slide') return saved;
+    } catch {
+      // ignore
+    }
+    return 'slide';
+  });
+  const [turnDirection, setTurnDirection] = useState<'next' | 'prev'>('next');
+  const [turnNonce, setTurnNonce] = useState(0);
+  const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
+
   // OCR panel state
   const [ocrOpen, setOcrOpen] = useState(false);
   const [ocrLang, setOcrLang] = useState<OcrLanguage>('eng+ben');
@@ -151,7 +176,24 @@ export function ReaderView({
     };
   }, []);
 
-  // Keyboard shortcut: press B to quickly toggle bookmark on the current page
+  // Persist reader view mode & transition preference
+  useEffect(() => {
+    try {
+      localStorage.setItem('foliosync.readerLayout.v1', viewMode);
+    } catch {
+      // ignore
+    }
+  }, [viewMode]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('foliosync.readerTransition.v1', transitionStyle);
+    } catch {
+      // ignore
+    }
+  }, [transitionStyle]);
+
+  // Keyboard shortcuts: B toggles bookmark; Left/Right & PageUp/PageDown turn pages
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -159,14 +201,42 @@ export function ReaderView({
       if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) {
         return;
       }
-      if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'b') {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key.toLowerCase() === 'b') {
         e.preventDefault();
         onToggleBookmark(doc.id, currentPage);
+      } else if (e.key === 'ArrowRight' || e.key === 'PageDown') {
+        if (viewMode === 'page') {
+          e.preventDefault();
+          const total = pdfHandle?.pageCount || doc.pageCount;
+          if (currentPage < total) {
+            setTurnDirection('next');
+            setTurnNonce((n) => n + 1);
+            const next = currentPage + 1;
+            setCurrentPage(next);
+            setPageInput(String(next));
+            onPageChange(next);
+            scrollContainerRef.current?.scrollTo({ top: 0, behavior: 'auto' });
+          }
+        }
+      } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+        if (viewMode === 'page') {
+          e.preventDefault();
+          if (currentPage > 1) {
+            setTurnDirection('prev');
+            setTurnNonce((n) => n + 1);
+            const prev = currentPage - 1;
+            setCurrentPage(prev);
+            setPageInput(String(prev));
+            onPageChange(prev);
+            scrollContainerRef.current?.scrollTo({ top: 0, behavior: 'auto' });
+          }
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [doc.id, currentPage, onToggleBookmark]);
+  }, [doc.id, doc.pageCount, pdfHandle, currentPage, viewMode, onToggleBookmark, onPageChange]);
 
   // Load PDF document from Blob lazily via ObjectURL
   useEffect(() => {
@@ -251,18 +321,28 @@ export function ReaderView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pdfHandle, doc.id]);
 
-  // Jump helper
+  // Jump helper with directional animation tracking
   const jumpToPage = useCallback(
     (pageNum: number) => {
       const total = pdfHandle?.pageCount || doc.pageCount;
       const clamped = Math.max(1, Math.min(total, pageNum));
-      setCurrentPage(clamped);
+      setCurrentPage((prev) => {
+        if (clamped !== prev) {
+          setTurnDirection(clamped > prev ? 'next' : 'prev');
+          setTurnNonce((n) => n + 1);
+        }
+        return clamped;
+      });
       setPageInput(String(clamped));
       onPageChange(clamped);
-      const target = scrollContainerRef.current?.querySelector(`[data-page-number="${clamped}"]`);
-      target?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      if (viewMode === 'scroll') {
+        const target = scrollContainerRef.current?.querySelector(`[data-page-number="${clamped}"]`);
+        target?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      } else {
+        scrollContainerRef.current?.scrollTo({ top: 0, behavior: 'auto' });
+      }
     },
-    [pdfHandle, doc.pageCount, onPageChange]
+    [pdfHandle, doc.pageCount, viewMode, onPageChange]
   );
 
   // Sync external initialPage jumps (e.g. from search results)
@@ -395,7 +475,7 @@ export function ReaderView({
           >
             <ArrowLeft className="w-4 h-4" />
           </button>
-          <span className="font-display text-sm sm:text-base font-semibold text-[#1C1B18] dark:text-[#ECEAE4] truncate max-w-[140px] sm:max-w-[260px]">
+          <span className="hidden sm:inline font-display text-sm sm:text-base font-semibold text-[#1C1B18] dark:text-[#ECEAE4] truncate max-w-[160px] md:max-w-[260px]">
             {doc.title}
           </span>
           {indexingPage > 0 && indexingPage < totalPages && (
@@ -405,29 +485,51 @@ export function ReaderView({
           )}
         </div>
 
-        {/* Center page jumper & desktop zoom */}
-        <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              const parsed = Number.parseInt(pageInput, 10);
-              if (Number.isFinite(parsed)) jumpToPage(parsed);
-            }}
-            className="flex items-center gap-1 text-xs font-mono-tabular text-[#62605A] dark:text-[#9A968C]"
-          >
-            <label htmlFor="reader-page-input" className="sr-only">
-              Page number
-            </label>
-            <input
-              id="reader-page-input"
-              type="text"
-              inputMode="numeric"
-              value={pageInput}
-              onChange={(e) => setPageInput(e.target.value)}
-              className="w-10 text-center rounded border border-[#E5E3DC] dark:border-[#2E2C28] bg-[#F8F7F4] dark:bg-[#141413] text-[#1C1B18] dark:text-[#ECEAE4] py-1 text-xs"
-            />
-            <span className="whitespace-nowrap">/ {totalPages}</span>
-          </form>
+        {/* Center page jumper with Prev/Next turn buttons & desktop zoom */}
+        <div className="flex items-center gap-1 sm:gap-3 shrink-0">
+          <div className="flex items-center gap-0.5 sm:gap-1">
+            <button
+              type="button"
+              disabled={currentPage <= 1}
+              onClick={() => jumpToPage(currentPage - 1)}
+              aria-label="Previous page"
+              title="Previous page (Left arrow)"
+              className="p-1.5 rounded-lg text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-35 disabled:pointer-events-none min-h-[36px] min-w-[30px] flex items-center justify-center"
+            >
+              <ChevronLeft className="w-4 h-4" />
+            </button>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const parsed = Number.parseInt(pageInput, 10);
+                if (Number.isFinite(parsed)) jumpToPage(parsed);
+              }}
+              className="flex items-center gap-1 text-xs font-mono-tabular text-[#62605A] dark:text-[#9A968C]"
+            >
+              <label htmlFor="reader-page-input" className="sr-only">
+                Page number
+              </label>
+              <input
+                id="reader-page-input"
+                type="text"
+                inputMode="numeric"
+                value={pageInput}
+                onChange={(e) => setPageInput(e.target.value)}
+                className="w-9 sm:w-10 text-center rounded border border-[#E5E3DC] dark:border-[#2E2C28] bg-[#F8F7F4] dark:bg-[#141413] text-[#1C1B18] dark:text-[#ECEAE4] py-1 text-xs"
+              />
+              <span className="whitespace-nowrap">/ {totalPages}</span>
+            </form>
+            <button
+              type="button"
+              disabled={currentPage >= totalPages}
+              onClick={() => jumpToPage(currentPage + 1)}
+              aria-label="Next page"
+              title="Next page (Right arrow)"
+              className="p-1.5 rounded-lg text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-35 disabled:pointer-events-none min-h-[36px] min-w-[30px] flex items-center justify-center"
+            >
+              <ChevronRight className="w-4 h-4" />
+            </button>
+          </div>
 
           <div className="hidden md:flex items-center gap-1 border-l border-[#E5E3DC] dark:border-[#2E2C28] pl-3">
             <button
@@ -563,6 +665,47 @@ export function ReaderView({
               );
             })}
           </div>
+          <div
+            className="hidden lg:flex items-center rounded-md border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] p-0.5 text-[11px] font-medium"
+            role="group"
+            aria-label="Reading layout"
+          >
+            <button
+              type="button"
+              aria-pressed={viewMode === 'page'}
+              onClick={() => setViewMode('page')}
+              className={`px-2 py-0.5 rounded transition-colors ${
+                viewMode === 'page'
+                  ? 'bg-[#1B5E63] text-white dark:bg-[#5EB5BC] dark:text-[#111110]'
+                  : 'text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4]'
+              }`}
+            >
+              Page
+            </button>
+            <button
+              type="button"
+              aria-pressed={viewMode === 'scroll'}
+              onClick={() => setViewMode('scroll')}
+              className={`px-2 py-0.5 rounded transition-colors ${
+                viewMode === 'scroll'
+                  ? 'bg-[#1B5E63] text-white dark:bg-[#5EB5BC] dark:text-[#111110]'
+                  : 'text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4]'
+              }`}
+            >
+              Scroll
+            </button>
+          </div>
+          {viewMode === 'page' && (
+            <button
+              type="button"
+              onClick={() => setTransitionStyle((s) => (s === 'slide' ? 'fade' : 'slide'))}
+              aria-label={`Page turn animation: ${transitionStyle}. Click to switch.`}
+              title={`Transition: ${transitionStyle === 'slide' ? 'Slide' : 'Fade'}`}
+              className="hidden lg:inline-flex items-center rounded-md border border-[#E5E3DC] dark:border-[#2E2C28] px-2 py-1 text-[11px] font-medium text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] transition-colors"
+            >
+              {transitionStyle === 'slide' ? 'Slide' : 'Fade'}
+            </button>
+          )}
           {pdfHandle && (
             <button
               type="button"
@@ -596,7 +739,24 @@ export function ReaderView({
         {/* Scrollable PDF Viewport */}
         <div
           ref={scrollContainerRef}
-          className="flex-1 overflow-auto studio-scroll px-3 sm:px-8 py-6 pb-24 sm:pb-10"
+          onTouchStart={(e) => {
+            if (viewMode !== 'page' || toolMode !== 'select' || e.touches.length !== 1) return;
+            swipeStartRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+          }}
+          onTouchEnd={(e) => {
+            if (viewMode !== 'page' || toolMode !== 'select' || !swipeStartRef.current || e.changedTouches.length !== 1) {
+              swipeStartRef.current = null;
+              return;
+            }
+            const dx = e.changedTouches[0].clientX - swipeStartRef.current.x;
+            const dy = e.changedTouches[0].clientY - swipeStartRef.current.y;
+            swipeStartRef.current = null;
+            if (Math.abs(dx) > 64 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+              if (dx < 0 && currentPage < totalPages) jumpToPage(currentPage + 1);
+              if (dx > 0 && currentPage > 1) jumpToPage(currentPage - 1);
+            }
+          }}
+          className="flex-1 overflow-auto studio-scroll px-3 sm:px-8 py-6 pb-24 sm:pb-10 relative"
         >
           {!blob ? (
             <div className="max-w-md mx-auto my-16 rounded-xl border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] p-8 text-center">
@@ -627,27 +787,90 @@ export function ReaderView({
               <p className="mt-2 text-xs text-[#62605A] dark:text-[#9A968C]">{loadError}</p>
             </div>
           ) : pdfHandle ? (
-            <div className="space-y-5">
-              {pageNumbers.map((pageNum) => (
-                <PdfPageCanvas
-                  key={`${doc.id}-p${pageNum}`}
-                  pdfDoc={pdfHandle.doc}
-                  docId={doc.id}
-                  pageNumber={pageNum}
-                  baseWidth={baseSize.w}
-                  baseHeight={baseSize.h}
-                  scale={scale}
-                  annotations={activeAnnotations}
-                  toolMode={toolMode}
-                  activeColor={activeColor}
-                  selectedAnnotationId={selectedAnnId}
-                  onAddAnnotation={onSaveAnnotation}
-                  onDeleteAnnotation={onDeleteAnnotation}
-                  onSelectAnnotation={handleSelectAnnotation}
-                  onVisible={handleVisiblePage}
-                />
-              ))}
-            </div>
+            viewMode === 'page' ? (
+              <div className="min-h-full flex flex-col items-center justify-start gap-4">
+                <div
+                  key={`${doc.id}-turn-${currentPage}-${turnNonce}`}
+                  data-testid="pdf-page-transition"
+                  data-transition={transitionStyle}
+                  data-direction={turnDirection}
+                  className={
+                    turnNonce === 0
+                      ? 'page-turn-fade'
+                      : transitionStyle === 'fade'
+                        ? 'page-turn-fade'
+                        : turnDirection === 'next'
+                          ? 'page-turn-slide-next'
+                          : 'page-turn-slide-prev'
+                  }
+                >
+                  <PdfPageCanvas
+                    key={`${doc.id}-single-p${currentPage}`}
+                    pdfDoc={pdfHandle.doc}
+                    docId={doc.id}
+                    pageNumber={currentPage}
+                    baseWidth={baseSize.w}
+                    baseHeight={baseSize.h}
+                    scale={scale}
+                    annotations={activeAnnotations}
+                    toolMode={toolMode}
+                    activeColor={activeColor}
+                    selectedAnnotationId={selectedAnnId}
+                    onAddAnnotation={onSaveAnnotation}
+                    onDeleteAnnotation={onDeleteAnnotation}
+                    onSelectAnnotation={handleSelectAnnotation}
+                    forceRender
+                  />
+                </div>
+                {totalPages > 1 && (
+                  <div className="no-print flex items-center gap-3 text-xs text-[#62605A] dark:text-[#9A968C]">
+                    <button
+                      type="button"
+                      disabled={currentPage <= 1}
+                      onClick={() => jumpToPage(currentPage - 1)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] px-3 py-1.5 font-medium text-[#1C1B18] dark:text-[#ECEAE4] hover:border-[#1B5E63] disabled:opacity-40 disabled:pointer-events-none transition-colors"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" aria-hidden="true" />
+                      Prev
+                    </button>
+                    <span className="font-mono-tabular">
+                      Page {currentPage} of {totalPages}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={currentPage >= totalPages}
+                      onClick={() => jumpToPage(currentPage + 1)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] px-3 py-1.5 font-medium text-[#1C1B18] dark:text-[#ECEAE4] hover:border-[#1B5E63] disabled:opacity-40 disabled:pointer-events-none transition-colors"
+                    >
+                      Next
+                      <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-5">
+                {pageNumbers.map((pageNum) => (
+                  <PdfPageCanvas
+                    key={`${doc.id}-p${pageNum}`}
+                    pdfDoc={pdfHandle.doc}
+                    docId={doc.id}
+                    pageNumber={pageNum}
+                    baseWidth={baseSize.w}
+                    baseHeight={baseSize.h}
+                    scale={scale}
+                    annotations={activeAnnotations}
+                    toolMode={toolMode}
+                    activeColor={activeColor}
+                    selectedAnnotationId={selectedAnnId}
+                    onAddAnnotation={onSaveAnnotation}
+                    onDeleteAnnotation={onDeleteAnnotation}
+                    onSelectAnnotation={handleSelectAnnotation}
+                    onVisible={handleVisiblePage}
+                  />
+                ))}
+              </div>
+            )
           ) : null}
         </div>
 

@@ -19,6 +19,7 @@ interface PdfPageCanvasProps {
   onDeleteAnnotation: (id: string) => void;
   onSelectAnnotation: (ann: AnnotationRecord) => void;
   onVisible?: (pageNumber: number) => void;
+  forceRender?: boolean;
 }
 
 /**
@@ -41,16 +42,21 @@ export function PdfPageCanvas({
   onDeleteAnnotation,
   onSelectAnnotation,
   onVisible,
+  forceRender = false,
 }: PdfPageCanvasProps) {
   const wrapperRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const [inView, setInView] = useState(pageNumber <= 2);
+  const [inView, setInView] = useState(forceRender || pageNumber <= 2);
   const [rendered, setRendered] = useState(false);
 
   const estWidth = Math.max(120, Math.floor(baseWidth * scale));
   const estHeight = Math.max(160, Math.floor(baseHeight * scale));
 
   useEffect(() => {
+    if (forceRender) {
+      setInView(true);
+      return;
+    }
     const el = wrapperRef.current;
     if (!el) return;
 
@@ -67,12 +73,12 @@ export function PdfPageCanvas({
     );
     io.observe(el);
     return () => io.disconnect();
-  }, [pageNumber, onVisible]);
+  }, [pageNumber, onVisible, forceRender]);
 
   useEffect(() => {
-    if (!inView || !canvasRef.current) {
+    if ((!inView && !forceRender) || !canvasRef.current) {
       // Release bitmap backing memory when scrolled far away on heavy PDFs
-      if (!inView && canvasRef.current) {
+      if (!inView && !forceRender && canvasRef.current) {
         canvasRef.current.width = 0;
         canvasRef.current.height = 0;
         setRendered(false);
