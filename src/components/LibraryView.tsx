@@ -259,6 +259,12 @@ export function LibraryView({
                         <span>
                           {doc.notesSyncedAt ? `Synced ${formatRelativeTime(doc.notesSyncedAt)}` : 'Local only'}
                         </span>
+                        {doc.driveFileId && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>Google Drive</span>
+                          </>
+                        )}
                       </div>
                     </div>
                   </button>

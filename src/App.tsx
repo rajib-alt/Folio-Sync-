@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Moon, Sun, X } from 'lucide-react';
 import type {
   AnnotationRecord,
+  DrivePdfFile,
+  DriveQuotaInfo,
   PageTextEntry,
   PdfDocumentMeta,
   RemotePdfEntry,
@@ -34,6 +36,22 @@ import {
   syncDocNotes,
   uploadPdfToRepo,
 } from './services/github';
+import {
+  clearDriveAccessToken,
+  getDriveAccessToken,
+  initDriveAuth,
+  signInGoogleDrive,
+  signOutGoogleDrive,
+} from './services/googleDriveAuth';
+import {
+  DriveAuthError,
+  deleteDrivePdf,
+  downloadPdfFromDrive,
+  fetchDriveQuota,
+  findOrCreateFolioSyncFolder,
+  listDrivePdfs,
+  uploadPdfToDrive,
+} from './services/googleDrive';
 import { getQuickPageCount } from './services/pdfEngine';
 import { generateSampleAtlas } from './services/samplePdf';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
@@ -85,6 +103,15 @@ export default function App() {
   const [confirmState, setConfirmState] = useState<PendingConfirm | null>(null);
   const [lastDeleted, setLastDeleted] = useState<AnnotationRecord | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+
+  // Google Drive state (access token cached strictly in memory inside googleDriveAuth)
+  const [driveUserEmail, setDriveUserEmail] = useState<string | null>(null);
+  const [driveConnected, setDriveConnected] = useState(false);
+  const [driveSigningIn, setDriveSigningIn] = useState(false);
+  const [driveNotice, setDriveNotice] = useState<string | null>(null);
+  const [driveQuota, setDriveQuota] = useState<DriveQuotaInfo | null>(null);
+  const [driveFiles, setDriveFiles] = useState<DrivePdfFile[] | null>(null);
+  const [driveLoading, setDriveLoading] = useState(false);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -139,6 +166,23 @@ export default function App() {
       active = false;
     };
   }, [refreshStorage]);
+
+  // Listen to Firebase Google Drive auth state (clears cached token on sign-out)
+  useEffect(() => {
+    const unsubscribe = initDriveAuth(
+      (user) => {
+        setDriveUserEmail(user.email || user.displayName || null);
+        setDriveConnected(true);
+      },
+      () => {
+        setDriveUserEmail(null);
+        setDriveConnected(false);
+        setDriveQuota(null);
+        setDriveFiles(null);
+      }
+    );
+    return unsubscribe;
+  }, []);
 
   // Cmd/Ctrl+K global search shortcut
   useEffect(() => {
@@ -619,6 +663,300 @@ export default function App() {
     [isOnline, syncConfig, connectionType, saveData, token, documents, activeDocId, refreshStorage, showToast]
   );
 
+  const handleDriveAuthFailure = useCallback((message?: string) => {
+    clearDriveAccessToken();
+    setDriveConnected(false);
+    setDriveNotice(message || 'Your Google Drive session expired. Please sign in again.');
+  }, []);
+
+  const refreshDriveLibrary = useCallback(
+    async (explicitToken?: string) => {
+      const accessToken = explicitToken || getDriveAccessToken();
+      if (!accessToken) {
+        handleDriveAuthFailure();
+        return;
+      }
+      setDriveLoading(true);
+      setDriveNotice(null);
+      try {
+        const [quota, folderId] = await Promise.all([
+          fetchDriveQuota(accessToken),
+          findOrCreateFolioSyncFolder(accessToken, syncConfig.driveFolderId),
+        ]);
+        const files = await listDrivePdfs(accessToken, folderId);
+        setDriveQuota(quota);
+        setDriveFiles(files);
+        if (folderId !== syncConfig.driveFolderId) {
+          const nextCfg: SyncConfig = { ...syncConfig, driveFolderId: folderId };
+          setSyncConfig(nextCfg);
+          persistSyncConfig(nextCfg);
+        }
+      } catch (err) {
+        if (err instanceof DriveAuthError) {
+          handleDriveAuthFailure(err.message);
+        } else {
+          setDriveNotice(err instanceof Error ? err.message : 'Could not load Google Drive files.');
+        }
+      } finally {
+        setDriveLoading(false);
+      }
+    },
+    [syncConfig, handleDriveAuthFailure]
+  );
+
+  const handleDriveSignIn = useCallback(async () => {
+    setDriveSigningIn(true);
+    setDriveNotice(null);
+    try {
+      const res = await signInGoogleDrive();
+      setDriveUserEmail(res.user.email || res.user.displayName || null);
+      setDriveConnected(true);
+      await refreshDriveLibrary(res.accessToken);
+      showToast('Connected to Google Drive.');
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'auth/unauthorized-domain') {
+        setDriveNotice(
+          'This domain is not yet authorized for Google sign-in. Add it under Firebase Console → Authentication → Authorized domains.'
+        );
+      } else if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        setDriveNotice('Sign-in was cancelled.');
+      } else {
+        setDriveNotice(
+          err instanceof Error
+            ? err.message
+            : 'Sign-in was cancelled or blocked. Please allow pop-ups and try again.'
+        );
+      }
+    } finally {
+      setDriveSigningIn(false);
+    }
+  }, [refreshDriveLibrary, showToast]);
+
+  const handleDriveSignOut = useCallback(async () => {
+    await signOutGoogleDrive();
+    setDriveUserEmail(null);
+    setDriveConnected(false);
+    setDriveQuota(null);
+    setDriveFiles(null);
+    setDriveNotice(null);
+    showToast('Disconnected Google Drive.');
+  }, [showToast]);
+
+  const executeDriveUpload = useCallback(
+    async (doc: PdfDocumentMeta, overrideCellular: boolean) => {
+      const accessToken = getDriveAccessToken();
+      if (!accessToken) {
+        handleDriveAuthFailure();
+        return;
+      }
+      const guard = shouldBlockHeavyTransfer({
+        isOnline,
+        pausePdfOnCellular: syncConfig.pausePdfOnCellular,
+        connectionType,
+        saveData,
+        userOverride: overrideCellular,
+      });
+      if (guard.blocked) {
+        showToast(guard.reason || 'Transfer paused.');
+        return;
+      }
+      const blob = await getDocumentBlob(doc.id);
+      if (!blob) {
+        showToast('Local PDF file missing.');
+        return;
+      }
+      try {
+        setTransferStatus(`Uploading ${doc.title} to Google Drive…`);
+        setTransferProgress(2);
+        const res = await uploadPdfToDrive({
+          token: accessToken,
+          doc,
+          blob,
+          folderId: syncConfig.driveFolderId,
+          existingFileId: doc.driveFileId,
+          onProgress: (pct, msg) => {
+            setTransferProgress(pct);
+            setTransferStatus(msg);
+          },
+        });
+        const updated: PdfDocumentMeta = {
+          ...doc,
+          driveFileId: res.fileId,
+          driveModifiedAt: res.modifiedTime,
+          updatedAt: Date.now(),
+        };
+        await saveDocument(updated);
+        setDocuments((prev) => prev.map((d) => (d.id === doc.id ? updated : d)));
+        if (res.folderId !== syncConfig.driveFolderId) {
+          const nextCfg: SyncConfig = { ...syncConfig, driveFolderId: res.folderId };
+          setSyncConfig(nextCfg);
+          persistSyncConfig(nextCfg);
+        }
+        await refreshDriveLibrary(accessToken);
+        showToast(`Uploaded “${doc.title}” to Google Drive.`);
+      } catch (err) {
+        if (err instanceof DriveAuthError) {
+          handleDriveAuthFailure(err.message);
+        } else {
+          showToast(err instanceof Error ? err.message : 'Google Drive upload failed.');
+        }
+      } finally {
+        setTransferStatus(null);
+        setTransferProgress(null);
+      }
+    },
+    [isOnline, syncConfig, connectionType, saveData, handleDriveAuthFailure, refreshDriveLibrary, showToast]
+  );
+
+  const handleDriveUploadPdf = useCallback(
+    async (doc: PdfDocumentMeta, overrideCellular: boolean) => {
+      if (doc.driveFileId) {
+        setConfirmState({
+          title: 'Replace file in Google Drive?',
+          message: `Update “${doc.title}” in your Google Drive FolioSync PDFs folder with the copy on this device?`,
+          confirmLabel: 'Replace file',
+          onConfirm: async () => {
+            setConfirmState(null);
+            await executeDriveUpload(doc, overrideCellular);
+          },
+        });
+        return;
+      }
+      await executeDriveUpload(doc, overrideCellular);
+    },
+    [executeDriveUpload]
+  );
+
+  const handleDriveDownloadPdf = useCallback(
+    async (file: DrivePdfFile, overrideCellular: boolean) => {
+      const accessToken = getDriveAccessToken();
+      if (!accessToken) {
+        handleDriveAuthFailure();
+        return;
+      }
+      const guard = shouldBlockHeavyTransfer({
+        isOnline,
+        pausePdfOnCellular: syncConfig.pausePdfOnCellular,
+        connectionType,
+        saveData,
+        userOverride: overrideCellular,
+      });
+      if (guard.blocked) {
+        showToast(guard.reason || 'Transfer paused.');
+        return;
+      }
+      try {
+        setTransferStatus(`Caching ${file.title} offline…`);
+        setTransferProgress(2);
+        const blob = await downloadPdfFromDrive({
+          token: accessToken,
+          fileId: file.id,
+          expectedSize: file.sizeBytes,
+          title: file.title,
+          onProgress: (pct, msg) => {
+            setTransferProgress(pct);
+            setTransferStatus(msg);
+          },
+        });
+        const pageCount = await getQuickPageCount(blob);
+        const now = Date.now();
+        const existing = documents.find(
+          (d) =>
+            d.driveFileId === file.id ||
+            (file.appDocId && d.id === file.appDocId) ||
+            d.fileName === file.name
+        );
+        const meta: PdfDocumentMeta = existing
+          ? {
+              ...existing,
+              sizeBytes: blob.size,
+              pageCount,
+              hasLocalFile: true,
+              driveFileId: file.id,
+              driveModifiedAt: file.modifiedTime,
+              updatedAt: now,
+            }
+          : {
+              id: file.appDocId || `drive_${file.id}`,
+              title: file.title,
+              fileName: file.name,
+              sizeBytes: blob.size,
+              pageCount,
+              lastPage: 1,
+              lastOpenedAt: now,
+              createdAt: now,
+              updatedAt: now,
+              hasLocalFile: true,
+              driveFileId: file.id,
+              driveModifiedAt: file.modifiedTime,
+              indexedPages: 0,
+            };
+        await saveDocument(meta, blob);
+        setDocuments((prev) => {
+          const rest = prev.filter((d) => d.id !== meta.id);
+          return [meta, ...rest];
+        });
+        if (activeDocId === meta.id) {
+          setActiveBlob(blob);
+        }
+        refreshStorage();
+        showToast(`Cached “${meta.title}” offline (${pageCount} pages).`);
+      } catch (err) {
+        if (err instanceof DriveAuthError) {
+          handleDriveAuthFailure(err.message);
+        } else {
+          showToast(err instanceof Error ? err.message : 'Google Drive download failed.');
+        }
+      } finally {
+        setTransferStatus(null);
+        setTransferProgress(null);
+      }
+    },
+    [isOnline, syncConfig, connectionType, saveData, documents, activeDocId, handleDriveAuthFailure, refreshStorage, showToast]
+  );
+
+  const handleDriveDeletePdf = useCallback(
+    (file: DrivePdfFile) => {
+      setConfirmState({
+        title: 'Delete from Google Drive?',
+        message: `Permanently delete “${file.title}” from your Google Drive? Your local copy and notes on this device will stay intact.`,
+        confirmLabel: 'Delete from Drive',
+        onConfirm: async () => {
+          setConfirmState(null);
+          const accessToken = getDriveAccessToken();
+          if (!accessToken) {
+            handleDriveAuthFailure();
+            return;
+          }
+          try {
+            await deleteDrivePdf(accessToken, file.id);
+            setDriveFiles((prev) => (prev ? prev.filter((f) => f.id !== file.id) : prev));
+            const linked = documents.find((d) => d.driveFileId === file.id);
+            if (linked) {
+              const updated: PdfDocumentMeta = {
+                ...linked,
+                driveFileId: undefined,
+                driveModifiedAt: undefined,
+                updatedAt: Date.now(),
+              };
+              await saveDocument(updated);
+              setDocuments((prev) => prev.map((d) => (d.id === linked.id ? updated : d)));
+            }
+            showToast(`Deleted “${file.title}” from Google Drive.`);
+          } catch (err) {
+            if (err instanceof DriveAuthError) {
+              handleDriveAuthFailure(err.message);
+            } else {
+              showToast(err instanceof Error ? err.message : 'Could not delete file from Google Drive.');
+            }
+          }
+        },
+      });
+    },
+    [documents, handleDriveAuthFailure, showToast]
+  );
+
   const openPrintForDoc = useCallback(async (doc: PdfDocumentMeta) => {
     const blob = doc.id === activeDocId && activeBlob ? activeBlob : (await getDocumentBlob(doc.id)) || null;
     setPrintDoc(doc);
@@ -894,6 +1232,19 @@ export default function App() {
         onDownloadPdf={handleDownloadPdf}
         transferStatus={transferStatus}
         transferProgress={transferProgress}
+        driveUserEmail={driveUserEmail}
+        driveConnected={driveConnected}
+        driveSigningIn={driveSigningIn}
+        driveNotice={driveNotice}
+        driveQuota={driveQuota}
+        driveFiles={driveFiles}
+        driveLoading={driveLoading}
+        onDriveSignIn={handleDriveSignIn}
+        onDriveSignOut={handleDriveSignOut}
+        onDriveRefresh={() => refreshDriveLibrary()}
+        onDriveUploadPdf={handleDriveUploadPdf}
+        onDriveDownloadPdf={handleDriveDownloadPdf}
+        onDriveDeletePdf={handleDriveDeletePdf}
       />
 
       {/* Confirm Dialog (no window.confirm) */}

@@ -6,15 +6,27 @@ import {
   Copy,
   Eye,
   EyeOff,
+  HardDrive,
   Loader2,
+  LogOut,
   RefreshCw,
   ShieldCheck,
+  Trash2,
   X,
 } from 'lucide-react';
-import type { PdfDocumentMeta, RemotePdfEntry, SyncConfig } from '../types';
+import type {
+  DrivePdfFile,
+  DriveQuotaInfo,
+  PdfDocumentMeta,
+  PdfStorageProvider,
+  RemotePdfEntry,
+  SyncConfig,
+} from '../types';
 import { buildGitHubPagesWorkflow, formatBytes, formatRelativeTime } from '../utils/format';
+import { computeQuotaPercent, DRIVE_FOLDER_NAME } from '../utils/googleDriveUtils';
 import { computeRepoSummary, shouldBlockHeavyTransfer } from '../utils/syncMerge';
 import { listRemotePdfs, verifyTokenAndRepos } from '../services/github';
+import { GoogleSignInButton } from './GoogleSignInButton';
 
 interface SyncSettingsModalProps {
   open: boolean;
@@ -32,6 +44,20 @@ interface SyncSettingsModalProps {
   onDownloadPdf: (entry: RemotePdfEntry, overrideCellular: boolean) => Promise<void>;
   transferStatus: string | null;
   transferProgress: number | null;
+  // Google Drive props
+  driveUserEmail: string | null;
+  driveConnected: boolean;
+  driveSigningIn: boolean;
+  driveNotice: string | null;
+  driveQuota: DriveQuotaInfo | null;
+  driveFiles: DrivePdfFile[] | null;
+  driveLoading: boolean;
+  onDriveSignIn: () => Promise<void>;
+  onDriveSignOut: () => Promise<void>;
+  onDriveRefresh: () => Promise<void>;
+  onDriveUploadPdf: (doc: PdfDocumentMeta, overrideCellular: boolean) => Promise<void>;
+  onDriveDownloadPdf: (file: DrivePdfFile, overrideCellular: boolean) => Promise<void>;
+  onDriveDeletePdf: (file: DrivePdfFile) => void;
 }
 
 export function SyncSettingsModal({
@@ -50,6 +76,19 @@ export function SyncSettingsModal({
   onDownloadPdf,
   transferStatus,
   transferProgress,
+  driveUserEmail,
+  driveConnected,
+  driveSigningIn,
+  driveNotice,
+  driveQuota,
+  driveFiles,
+  driveLoading,
+  onDriveSignIn,
+  onDriveSignOut,
+  onDriveRefresh,
+  onDriveUploadPdf,
+  onDriveDownloadPdf,
+  onDriveDeletePdf,
 }: SyncSettingsModalProps) {
   const [tab, setTab] = useState<'sync' | 'library' | 'pages'>('sync');
   const [draftConfig, setDraftConfig] = useState<SyncConfig>(config);
@@ -186,7 +225,7 @@ export function SyncSettingsModal({
               GitHub Sync & Offline Setup
             </h2>
             <p className="mt-1 text-xs text-[#62605A] dark:text-[#9A968C]">
-              Separate private repositories for notes, heavy PDFs, and your GitHub Pages app.
+              Sync lightweight notes to GitHub and store heavy PDFs in Google Drive or a private PDF repo.
             </p>
           </div>
           <button
@@ -200,11 +239,11 @@ export function SyncSettingsModal({
         </div>
 
         {/* Tabs */}
-        <div className="shrink-0 px-5 py-2.5 border-b border-[#E5E3DC] dark:border-[#2E2C28] bg-[#F8F7F4] dark:bg-[#161513] flex items-center gap-1">
+        <div className="shrink-0 px-4 sm:px-5 py-2.5 border-b border-[#E5E3DC] dark:border-[#2E2C28] bg-[#F8F7F4] dark:bg-[#161513] flex items-center gap-1">
           {[
-            { id: 'sync' as const, label: 'Token & Notes Sync' },
-            { id: 'library' as const, label: 'PDF Repo Manager' },
-            { id: 'pages' as const, label: 'GitHub Pages Deploy' },
+            { id: 'sync' as const, label: 'Token & Notes Sync', mobileLabel: 'Notes Sync' },
+            { id: 'library' as const, label: 'PDF Storage', mobileLabel: 'PDF Storage' },
+            { id: 'pages' as const, label: 'GitHub Pages Deploy', mobileLabel: 'Pages Deploy' },
           ].map((t) => (
             <button
               key={t.id}
@@ -213,13 +252,14 @@ export function SyncSettingsModal({
                 setTab(t.id);
                 setErrorMsg(null);
               }}
-              className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+              className={`px-2.5 sm:px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap ${
                 tab === t.id
                   ? 'bg-white dark:bg-[#1D1C1A] text-[#1C1B18] dark:text-[#ECEAE4] shadow-xs'
                   : 'text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4]'
               }`}
             >
-              {t.label}
+              <span className="sm:hidden">{t.mobileLabel}</span>
+              <span className="hidden sm:inline">{t.label}</span>
             </button>
           ))}
         </div>
@@ -440,119 +480,371 @@ export function SyncSettingsModal({
             </>
           )}
 
-          {tab === 'library' && (
-            <div className="space-y-5">
-              <div className="rounded-lg border border-[#E5E3DC] dark:border-[#2E2C28] bg-[#F8F7F4] dark:bg-[#161513] p-3.5 text-xs text-[#62605A] dark:text-[#9A968C] leading-relaxed">
-                PDFs larger than 25 MB are automatically split into 25 MB chunks with a manifest JSON so even 400 MB+ books upload and reassemble safely in a private GitHub repository.
-                {heavyGuard.blocked && (
-                  <span className="block mt-1.5 font-medium text-[#9A5B13] dark:text-[#E5B567]">
-                    {heavyGuard.reason}
-                  </span>
-                )}
-              </div>
+          {tab === 'library' && (() => {
+            const provider: PdfStorageProvider = draftConfig.pdfStorageProvider || 'gdrive';
+            const setProvider = (next: PdfStorageProvider) => {
+              const nextCfg: SyncConfig = { ...draftConfig, pdfStorageProvider: next };
+              setDraftConfig(nextCfg);
+              onSaveConfig(nextCfg, draftToken);
+            };
+            const quotaPct = driveQuota ? computeQuotaPercent(driveQuota) : 0;
 
-              {transferStatus && (
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between text-xs text-[#1B5E63] dark:text-[#5EB5BC]">
-                    <span>{transferStatus}</span>
-                    {transferProgress !== null && <span className="font-mono-tabular">{transferProgress}%</span>}
-                  </div>
-                  <div className="h-1.5 rounded-full bg-[#E5E3DC] dark:bg-[#2E2C28] overflow-hidden">
-                    <div
-                      className="h-full bg-[#1B5E63] dark:bg-[#5EB5BC] transition-all"
-                      style={{ width: `${transferProgress ?? 0}%` }}
-                    />
-                  </div>
-                </div>
-              )}
-
-              {/* Upload local PDFs */}
-              <section className="space-y-2">
-                <h3 className="text-xs font-semibold text-[#1C1B18] dark:text-[#ECEAE4]">
-                  Local PDFs on this device
-                </h3>
-                <div className="divide-y divide-[#E5E3DC] dark:divide-[#2E2C28] border-y border-[#E5E3DC] dark:border-[#2E2C28]">
-                  {documents.filter((d) => d.hasLocalFile).map((d) => (
-                    <div key={d.id} className="py-3 flex items-center justify-between gap-3">
-                      <div className="min-w-0">
-                        <p className="text-sm font-medium text-[#1C1B18] dark:text-[#ECEAE4] truncate">
-                          {d.title}
-                        </p>
-                        <p className="text-xs text-[#62605A] dark:text-[#9A968C] font-mono-tabular">
-                          {formatBytes(d.sizeBytes)} · {d.pageCount}p
-                          {d.sizeBytes > 25 * 1024 * 1024 ? ' · auto-chunked' : ''}
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        disabled={!draftToken.trim() || !isOnline}
-                        onClick={() => onUploadPdf(d, true)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5E3DC] dark:border-[#2E2C28] px-3 py-1.5 text-xs font-medium text-[#1C1B18] dark:text-[#ECEAE4] hover:border-[#1B5E63] disabled:opacity-40 whitespace-nowrap"
-                      >
-                        <CloudUpload className="w-3.5 h-3.5" aria-hidden="true" />
-                        Upload to repo
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </section>
-
-              {/* Remote PDFs */}
-              <section className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-xs font-semibold text-[#1C1B18] dark:text-[#ECEAE4]">
-                    Files in {draftConfig.pdfRepo || 'PDF repo'}
-                  </h3>
+            return (
+              <div className="space-y-5">
+                {/* Provider selector */}
+                <div
+                  role="tablist"
+                  aria-label="PDF storage provider"
+                  className="flex sm:inline-flex w-full sm:w-auto rounded-lg border border-[#E5E3DC] dark:border-[#2E2C28] bg-[#F8F7F4] dark:bg-[#161513] p-1 gap-1"
+                >
                   <button
                     type="button"
-                    disabled={busy || !draftToken.trim() || !isOnline}
-                    onClick={handleLoadRemoteLibrary}
-                    className="text-xs font-medium text-[#1B5E63] dark:text-[#5EB5BC] hover:underline disabled:opacity-40"
+                    role="tab"
+                    aria-selected={provider === 'gdrive'}
+                    onClick={() => setProvider('gdrive')}
+                    className={`flex-1 sm:flex-none px-2.5 sm:px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap ${
+                      provider === 'gdrive'
+                        ? 'bg-white dark:bg-[#1D1C1A] text-[#1C1B18] dark:text-[#ECEAE4] shadow-xs'
+                        : 'text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4]'
+                    }`}
                   >
-                    {busy ? 'Loading…' : 'List remote PDFs'}
+                    <span className="sm:hidden">Google Drive</span>
+                    <span className="hidden sm:inline">Google Drive (15 GB free)</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={provider === 'github'}
+                    onClick={() => setProvider('github')}
+                    className={`flex-1 sm:flex-none px-2.5 sm:px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap ${
+                      provider === 'github'
+                        ? 'bg-white dark:bg-[#1D1C1A] text-[#1C1B18] dark:text-[#ECEAE4] shadow-xs'
+                        : 'text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4]'
+                    }`}
+                  >
+                    <span className="sm:hidden">GitHub Repo</span>
+                    <span className="hidden sm:inline">GitHub PDF Repo</span>
                   </button>
                 </div>
 
-                {remoteEntries === null ? (
-                  <p className="text-xs text-[#62605A] dark:text-[#9A968C]">
-                    Connect your token and click “List remote PDFs” to browse files in your private library repo.
-                  </p>
-                ) : remoteEntries.length === 0 ? (
-                  <p className="text-xs text-[#62605A] dark:text-[#9A968C]">
-                    No PDFs uploaded yet in the <code className="font-mono">library/</code> folder.
-                  </p>
-                ) : (
-                  <div className="divide-y divide-[#E5E3DC] dark:divide-[#2E2C28] border-y border-[#E5E3DC] dark:border-[#2E2C28]">
-                    {remoteEntries.map((entry) => (
-                      <div key={entry.path} className="py-3 flex items-center justify-between gap-3">
-                        <div className="min-w-0">
-                          <p className="text-sm font-medium text-[#1C1B18] dark:text-[#ECEAE4] truncate">
-                            {entry.title}
-                          </p>
-                          <p className="text-xs text-[#62605A] dark:text-[#9A968C] font-mono-tabular">
-                            {formatBytes(entry.sizeBytes)}
-                            {entry.isChunked ? ` · ${entry.chunkCount} chunks` : ''}
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          disabled={!isOnline}
-                          onClick={() => onDownloadPdf(entry, true)}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#1B5E63] text-white px-3 py-1.5 text-xs font-medium hover:bg-[#14494D] disabled:opacity-40 whitespace-nowrap"
-                        >
-                          <CloudDownload className="w-3.5 h-3.5" aria-hidden="true" />
-                          Download offline
-                        </button>
-                      </div>
-                    ))}
+                {heavyGuard.blocked && (
+                  <div className="rounded-lg border border-[#E5B567]/50 bg-[#FDF7EB] dark:bg-[#2A2316] px-3.5 py-2.5 text-xs font-medium text-[#9A5B13] dark:text-[#E5B567]">
+                    {heavyGuard.reason}
                   </div>
                 )}
-              </section>
-            </div>
-          )}
+
+                {transferStatus && (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-xs text-[#1B5E63] dark:text-[#5EB5BC]">
+                      <span>{transferStatus}</span>
+                      {transferProgress !== null && <span className="font-mono-tabular">{transferProgress}%</span>}
+                    </div>
+                    <div className="h-1.5 rounded-full bg-[#E5E3DC] dark:bg-[#2E2C28] overflow-hidden">
+                      <div
+                        className="h-full bg-[#1B5E63] dark:bg-[#5EB5BC] transition-all"
+                        style={{ width: `${transferProgress ?? 0}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {provider === 'gdrive' ? (
+                  <div className="space-y-5">
+                    {!driveConnected ? (
+                      <div className="rounded-xl border border-[#E5E3DC] dark:border-[#2E2C28] bg-[#F8F7F4] dark:bg-[#161513] p-5 space-y-4">
+                        <div className="flex items-start gap-3">
+                          <HardDrive className="w-5 h-5 text-[#1B5E63] dark:text-[#5EB5BC] shrink-0 mt-0.5" aria-hidden="true" />
+                          <div className="space-y-1">
+                            <h3 className="text-sm font-semibold text-[#1C1B18] dark:text-[#ECEAE4]">
+                              Store heavy PDFs in Google Drive
+                            </h3>
+                            <p className="text-xs text-[#62605A] dark:text-[#9A968C] leading-relaxed">
+                              Keep 400 MB+ books in your own private <span className="font-medium">{DRIVE_FOLDER_NAME}</span> folder without hitting GitHub file limits. Downloaded PDFs cache offline inside this browser on both Android and desktop, while notes and highlights stay synced to GitHub.
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-3">
+                          <GoogleSignInButton
+                            onClick={onDriveSignIn}
+                            loading={driveSigningIn}
+                            disabled={!isOnline}
+                          />
+                          {!isOnline && (
+                            <span className="text-xs text-[#9A5B13] dark:text-[#E5B567]">
+                              Connect to the internet to sign in.
+                            </span>
+                          )}
+                        </div>
+                        {driveNotice && (
+                          <p className="text-xs text-[#B9382C] dark:text-[#F08A80]">{driveNotice}</p>
+                        )}
+                      </div>
+                    ) : (
+                      <>
+                        {/* Connected account + quota */}
+                        <div className="rounded-xl border border-[#E5E3DC] dark:border-[#2E2C28] bg-[#F8F7F4] dark:bg-[#161513] p-4 space-y-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <p className="text-xs font-semibold text-[#1C1B18] dark:text-[#ECEAE4]">
+                                Google Drive connected
+                              </p>
+                              <p className="text-xs text-[#62605A] dark:text-[#9A968C] truncate">
+                                {driveQuota?.email || driveUserEmail || 'Signed in'} · Folder: {DRIVE_FOLDER_NAME}
+                              </p>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                disabled={driveLoading || !isOnline}
+                                onClick={onDriveRefresh}
+                                className="inline-flex items-center gap-1 rounded-lg border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] px-2.5 py-1.5 text-xs font-medium text-[#1C1B18] dark:text-[#ECEAE4] hover:border-[#1B5E63] disabled:opacity-40"
+                              >
+                                <RefreshCw className={`w-3.5 h-3.5 ${driveLoading ? 'animate-spin' : ''}`} />
+                                Refresh
+                              </button>
+                              <button
+                                type="button"
+                                onClick={onDriveSignOut}
+                                className="inline-flex items-center gap-1 rounded-lg border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] px-2.5 py-1.5 text-xs font-medium text-[#62605A] dark:text-[#9A968C] hover:text-[#B9382C] dark:hover:text-[#F08A80]"
+                              >
+                                <LogOut className="w-3.5 h-3.5" />
+                                Sign out
+                              </button>
+                            </div>
+                          </div>
+
+                          {driveQuota && driveQuota.limitBytes > 0 && (
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between text-[11px] text-[#62605A] dark:text-[#9A968C] tabular-nums">
+                                <span>
+                                  {formatBytes(driveQuota.usageBytes)} used of {formatBytes(driveQuota.limitBytes)}
+                                </span>
+                                <span>{quotaPct}%</span>
+                              </div>
+                              <div className="h-1.5 rounded-full bg-[#E5E3DC] dark:bg-[#2E2C28] overflow-hidden">
+                                <div
+                                  className="h-full bg-[#1B5E63] dark:bg-[#5EB5BC] transition-all"
+                                  style={{ width: `${quotaPct}%` }}
+                                />
+                              </div>
+                            </div>
+                          )}
+
+                          {driveNotice && (
+                            <p className="text-xs text-[#B9382C] dark:text-[#F08A80]">{driveNotice}</p>
+                          )}
+                        </div>
+
+                        {/* Upload local PDFs to Drive */}
+                        <section className="space-y-2">
+                          <h3 className="text-xs font-semibold text-[#1C1B18] dark:text-[#ECEAE4]">
+                            Upload local PDFs to Google Drive
+                          </h3>
+                          {documents.filter((d) => d.hasLocalFile).length === 0 ? (
+                            <p className="text-xs text-[#62605A] dark:text-[#9A968C]">
+                              No local PDFs cached on this device yet.
+                            </p>
+                          ) : (
+                            <div className="divide-y divide-[#E5E3DC] dark:divide-[#2E2C28] border-y border-[#E5E3DC] dark:border-[#2E2C28]">
+                              {documents.filter((d) => d.hasLocalFile).map((d) => (
+                                <div key={d.id} className="py-3 flex items-center justify-between gap-3">
+                                  <div className="min-w-0">
+                                    <p className="text-sm font-medium text-[#1C1B18] dark:text-[#ECEAE4] truncate">
+                                      {d.title}
+                                    </p>
+                                    <p className="text-xs text-[#62605A] dark:text-[#9A968C] font-mono-tabular">
+                                      {formatBytes(d.sizeBytes)} · {d.pageCount}p
+                                      {d.driveFileId ? ' · on Drive' : ''}
+                                    </p>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    disabled={!isOnline || Boolean(transferStatus)}
+                                    onClick={() => onDriveUploadPdf(d, true)}
+                                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5E3DC] dark:border-[#2E2C28] px-3 py-1.5 text-xs font-medium text-[#1C1B18] dark:text-[#ECEAE4] hover:border-[#1B5E63] disabled:opacity-40 whitespace-nowrap"
+                                  >
+                                    <CloudUpload className="w-3.5 h-3.5" aria-hidden="true" />
+                                    {d.driveFileId ? 'Update on Drive' : 'Upload to Drive'}
+                                  </button>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </section>
+
+                        {/* Browse & cache Drive PDFs offline */}
+                        <section className="space-y-2">
+                          <div className="flex items-center justify-between">
+                            <h3 className="text-xs font-semibold text-[#1C1B18] dark:text-[#ECEAE4]">
+                              PDFs in {DRIVE_FOLDER_NAME}
+                            </h3>
+                            <span className="text-[11px] text-[#62605A] dark:text-[#9A968C]">
+                              Caches offline in browser
+                            </span>
+                          </div>
+
+                          {driveLoading && driveFiles === null ? (
+                            <div className="py-6 flex items-center justify-center gap-2 text-xs text-[#62605A] dark:text-[#9A968C]">
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                              Loading files from Google Drive…
+                            </div>
+                          ) : !driveFiles || driveFiles.length === 0 ? (
+                            <p className="text-xs text-[#62605A] dark:text-[#9A968C] py-2">
+                              No PDFs uploaded to Google Drive yet. Upload a local book above to access and cache it across Android and desktop.
+                            </p>
+                          ) : (
+                            <div className="divide-y divide-[#E5E3DC] dark:divide-[#2E2C28] border-y border-[#E5E3DC] dark:border-[#2E2C28]">
+                              {driveFiles.map((file) => {
+                                const cachedDoc = documents.find(
+                                  (d) =>
+                                    d.hasLocalFile &&
+                                    (d.driveFileId === file.id ||
+                                      (file.appDocId && d.id === file.appDocId))
+                                );
+                                return (
+                                  <div key={file.id} className="py-3 flex items-center justify-between gap-3">
+                                    <div className="min-w-0">
+                                      <p className="text-sm font-medium text-[#1C1B18] dark:text-[#ECEAE4] truncate">
+                                        {file.title}
+                                      </p>
+                                      <p className="text-xs text-[#62605A] dark:text-[#9A968C] font-mono-tabular">
+                                        {formatBytes(file.sizeBytes)}
+                                        {file.pageCount ? ` · ${file.pageCount}p` : ''}
+                                        {cachedDoc ? ' · cached offline' : ''}
+                                      </p>
+                                    </div>
+                                    <div className="flex items-center gap-1.5 shrink-0">
+                                      <button
+                                        type="button"
+                                        disabled={!isOnline || Boolean(transferStatus)}
+                                        onClick={() => onDriveDownloadPdf(file, true)}
+                                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#1B5E63] text-white px-3 py-1.5 text-xs font-medium hover:bg-[#14494D] disabled:opacity-40 whitespace-nowrap"
+                                      >
+                                        <CloudDownload className="w-3.5 h-3.5" aria-hidden="true" />
+                                        {cachedDoc ? 'Re-cache' : 'Cache offline'}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={!isOnline || Boolean(transferStatus)}
+                                        onClick={() => onDriveDeletePdf(file)}
+                                        aria-label={`Delete ${file.title} from Google Drive`}
+                                        className="p-1.5 rounded-lg text-[#62605A] dark:text-[#9A968C] hover:text-[#B9382C] dark:hover:text-[#F08A80] disabled:opacity-40"
+                                      >
+                                        <Trash2 className="w-4 h-4" />
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </section>
+                      </>
+                    )}
+
+                    <p className="text-[11px] text-[#62605A] dark:text-[#9A968C] leading-relaxed">
+                      Tip: Google Drive stores only the PDF files you upload through FolioSync. If signing in from a custom GitHub Pages domain shows an unauthorized domain notice, add that domain under Firebase Authentication authorized domains.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-5">
+                    <div className="rounded-lg border border-[#E5E3DC] dark:border-[#2E2C28] bg-[#F8F7F4] dark:bg-[#161513] p-3.5 text-xs text-[#62605A] dark:text-[#9A968C] leading-relaxed">
+                      PDFs larger than 25 MB are automatically split into 25 MB chunks with a manifest JSON so books upload and reassemble safely in a private GitHub repository. Note: GitHub recommends keeping repos under ~1–5 GB, so use Google Drive for very large libraries.
+                    </div>
+
+                    {/* Upload local PDFs */}
+                    <section className="space-y-2">
+                      <h3 className="text-xs font-semibold text-[#1C1B18] dark:text-[#ECEAE4]">
+                        Local PDFs on this device
+                      </h3>
+                      <div className="divide-y divide-[#E5E3DC] dark:divide-[#2E2C28] border-y border-[#E5E3DC] dark:border-[#2E2C28]">
+                        {documents.filter((d) => d.hasLocalFile).map((d) => (
+                          <div key={d.id} className="py-3 flex items-center justify-between gap-3">
+                            <div className="min-w-0">
+                              <p className="text-sm font-medium text-[#1C1B18] dark:text-[#ECEAE4] truncate">
+                                {d.title}
+                              </p>
+                              <p className="text-xs text-[#62605A] dark:text-[#9A968C] font-mono-tabular">
+                                {formatBytes(d.sizeBytes)} · {d.pageCount}p
+                                {d.sizeBytes > 25 * 1024 * 1024 ? ' · auto-chunked' : ''}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={!draftToken.trim() || !isOnline}
+                              onClick={() => onUploadPdf(d, true)}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5E3DC] dark:border-[#2E2C28] px-3 py-1.5 text-xs font-medium text-[#1C1B18] dark:text-[#ECEAE4] hover:border-[#1B5E63] disabled:opacity-40 whitespace-nowrap"
+                            >
+                              <CloudUpload className="w-3.5 h-3.5" aria-hidden="true" />
+                              Upload to repo
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </section>
+
+                    {/* Remote PDFs */}
+                    <section className="space-y-2">
+                      <div className="flex items-center justify-between">
+                        <h3 className="text-xs font-semibold text-[#1C1B18] dark:text-[#ECEAE4]">
+                          Files in {draftConfig.pdfRepo || 'PDF repo'}
+                        </h3>
+                        <button
+                          type="button"
+                          disabled={busy || !draftToken.trim() || !isOnline}
+                          onClick={handleLoadRemoteLibrary}
+                          className="text-xs font-medium text-[#1B5E63] dark:text-[#5EB5BC] hover:underline disabled:opacity-40"
+                        >
+                          {busy ? 'Loading…' : 'List remote PDFs'}
+                        </button>
+                      </div>
+
+                      {remoteEntries === null ? (
+                        <p className="text-xs text-[#62605A] dark:text-[#9A968C]">
+                          Connect your token and click “List remote PDFs” to browse files in your private library repo.
+                        </p>
+                      ) : remoteEntries.length === 0 ? (
+                        <p className="text-xs text-[#62605A] dark:text-[#9A968C]">
+                          No PDFs uploaded yet in the <code className="font-mono">library/</code> folder.
+                        </p>
+                      ) : (
+                        <div className="divide-y divide-[#E5E3DC] dark:divide-[#2E2C28] border-y border-[#E5E3DC] dark:border-[#2E2C28]">
+                          {remoteEntries.map((entry) => (
+                            <div key={entry.path} className="py-3 flex items-center justify-between gap-3">
+                              <div className="min-w-0">
+                                <p className="text-sm font-medium text-[#1C1B18] dark:text-[#ECEAE4] truncate">
+                                  {entry.title}
+                                </p>
+                                <p className="text-xs text-[#62605A] dark:text-[#9A968C] font-mono-tabular">
+                                  {formatBytes(entry.sizeBytes)}
+                                  {entry.isChunked ? ` · ${entry.chunkCount} chunks` : ''}
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={!isOnline}
+                                onClick={() => onDownloadPdf(entry, true)}
+                                className="inline-flex items-center gap-1.5 rounded-lg bg-[#1B5E63] text-white px-3 py-1.5 text-xs font-medium hover:bg-[#14494D] disabled:opacity-40 whitespace-nowrap"
+                              >
+                                <CloudDownload className="w-3.5 h-3.5" aria-hidden="true" />
+                                Download offline
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </section>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {tab === 'pages' && (
             <div className="space-y-4">
+              <div className="rounded-lg border border-[#E5B567]/60 bg-[#FDF7EB] dark:bg-[#2A2316] p-3.5 text-xs text-[#9A5B13] dark:text-[#E5B567] leading-relaxed">
+                <strong>Important:</strong> In your GitHub repo open <strong>Settings → Pages → Build and deployment</strong> and set <strong>Source</strong> to <strong>GitHub Actions</strong> (not “Deploy from a branch”). Otherwise GitHub’s default branch deploy overwrites the built app with raw source files and displays a blank white page.
+              </div>
               <p className="text-sm text-[#4A4843] dark:text-[#C7C3BA] leading-relaxed">
                 Host FolioSync cleanly on GitHub Pages in a separate repository from your private notes and PDFs. Save the workflow below to <code className="font-mono text-xs">.github/workflows/deploy.yml</code> in your app repository.
               </p>

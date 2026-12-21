@@ -87,6 +87,10 @@ export interface PdfDocumentMeta {
   remoteChunked?: boolean;
   remoteChunkCount?: number;
   remotePath?: string;
+  /** Google Drive file ID when PDF is stored in Google Drive */
+  driveFileId?: string;
+  /** Google Drive modified time (ISO) for reference */
+  driveModifiedAt?: string;
   /** Number of pages whose text layer has been extracted & cached */
   indexedPages: number;
   /** Optional OCR / photo description tags for search */
@@ -122,6 +126,8 @@ export interface SearchResult {
   color?: AnnotationColor;
 }
 
+export type PdfStorageProvider = 'github' | 'gdrive';
+
 export interface SyncConfig {
   githubOwner: string;
   notesRepo: string;
@@ -133,12 +139,34 @@ export interface SyncConfig {
   notesOnlySync: boolean;
   /** Default true: never download/upload heavy PDFs on cellular / save-data */
   pausePdfOnCellular: boolean;
+  /** Preferred backend for heavy PDF storage ('github' or 'gdrive') */
+  pdfStorageProvider?: PdfStorageProvider;
+  /** Cached Google Drive folder ID for FolioSync PDFs */
+  driveFolderId?: string;
   lastSyncedAt?: number;
   notesRepoSizeBytes?: number;
   pdfRepoSizeBytes?: number;
   lastSyncedNoteFiles?: number;
   lastSyncedPushedFiles?: number;
   lastSyncedPdfFiles?: number;
+}
+
+export interface DrivePdfFile {
+  id: string;
+  name: string;
+  title: string;
+  sizeBytes: number;
+  modifiedTime?: string;
+  appDocId?: string;
+  pageCount?: number;
+  mimeType: string;
+}
+
+export interface DriveQuotaInfo {
+  limitBytes: number;
+  usageBytes: number;
+  usageInDriveBytes: number;
+  email?: string;
 }
 
 export interface SyncQueueItem {

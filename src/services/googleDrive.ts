@@ -1,0 +1,294 @@
+import type { DrivePdfFile, DriveQuotaInfo, PdfDocumentMeta } from '../types';
+import {
+  DRIVE_FOLDER_MIME,
+  DRIVE_FOLDER_NAME,
+  DRIVE_PDF_MIME,
+  DRIVE_UPLOAD_CHUNK_BYTES,
+  buildContentRangeHeader,
+  buildFolderSearchQuery,
+  buildPdfListQuery,
+  computeUploadProgress,
+  mapRawDriveFile,
+  parseDriveQuota,
+  parseResumableRangeEnd,
+  sanitizeDriveFileName,
+} from '../utils/googleDriveUtils';
+
+const DRIVE_API = 'https://www.googleapis.com/drive/v3';
+const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3';
+
+export class DriveAuthError extends Error {
+  constructor(message = 'Your Google Drive session expired. Please sign in again.') {
+    super(message);
+    this.name = 'DriveAuthError';
+  }
+}
+
+async function assertOk(res: Response, fallbackMessage: string): Promise<void> {
+  if (res.ok) return;
+  if (res.status === 401) {
+    throw new DriveAuthError();
+  }
+  let detail = '';
+  try {
+    const data = (await res.json()) as { error?: { message?: string } };
+    detail = data.error?.message || '';
+  } catch {
+    // ignore non-JSON body
+  }
+  throw new Error(detail ? `${fallbackMessage}: ${detail}` : `${fallbackMessage} (${res.status}).`);
+}
+
+export async function fetchDriveQuota(token: string): Promise<DriveQuotaInfo> {
+  const res = await fetch(`${DRIVE_API}/about?fields=storageQuota,user(emailAddress)`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  await assertOk(res, 'Could not read Google Drive storage info');
+  const data = (await res.json()) as {
+    storageQuota?: {
+      limit?: string | number;
+      usage?: string | number;
+      usageInDrive?: string | number;
+    };
+    user?: { emailAddress?: string };
+  };
+  return parseDriveQuota(data);
+}
+
+export async function findOrCreateFolioSyncFolder(
+  token: string,
+  cachedFolderId?: string
+): Promise<string> {
+  if (cachedFolderId) {
+    const checkRes = await fetch(
+      `${DRIVE_API}/files/${encodeURIComponent(cachedFolderId)}?fields=id,name,trashed,mimeType`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    if (checkRes.status === 401) throw new DriveAuthError();
+    if (checkRes.ok) {
+      const existing = (await checkRes.json()) as {
+        id?: string;
+        trashed?: boolean;
+        mimeType?: string;
+      };
+      if (existing.id && !existing.trashed && existing.mimeType === DRIVE_FOLDER_MIME) {
+        return existing.id;
+      }
+    }
+  }
+
+  const query = encodeURIComponent(buildFolderSearchQuery(DRIVE_FOLDER_NAME));
+  const searchRes = await fetch(
+    `${DRIVE_API}/files?q=${query}&fields=files(id,name)&pageSize=5`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  await assertOk(searchRes, 'Could not search Google Drive folders');
+  const searchData = (await searchRes.json()) as { files?: Array<{ id?: string }> };
+  const foundId = searchData.files?.[0]?.id;
+  if (foundId) return foundId;
+
+  const createRes = await fetch(`${DRIVE_API}/files?fields=id`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      name: DRIVE_FOLDER_NAME,
+      mimeType: DRIVE_FOLDER_MIME,
+    }),
+  });
+  await assertOk(createRes, 'Could not create FolioSync PDFs folder in Google Drive');
+  const created = (await createRes.json()) as { id?: string };
+  if (!created.id) {
+    throw new Error('Google Drive did not return a folder ID.');
+  }
+  return created.id;
+}
+
+export async function listDrivePdfs(
+  token: string,
+  folderId?: string
+): Promise<DrivePdfFile[]> {
+  const query = encodeURIComponent(buildPdfListQuery(folderId));
+  const fields = encodeURIComponent('files(id,name,size,modifiedTime,mimeType,appProperties)');
+  const res = await fetch(
+    `${DRIVE_API}/files?q=${query}&fields=${fields}&orderBy=modifiedTime%20desc&pageSize=100`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  await assertOk(res, 'Could not list PDFs from Google Drive');
+  const data = (await res.json()) as { files?: Array<Record<string, unknown>> };
+  const mapped: DrivePdfFile[] = [];
+  for (const item of data.files || []) {
+    const file = mapRawDriveFile(item);
+    if (file) mapped.push(file);
+  }
+  return mapped;
+}
+
+/**
+ * Uploads or replaces a heavy PDF (400 MB+) using Google Drive's resumable upload
+ * protocol in 8 MiB chunks to stay memory-safe on Android and desktop browsers.
+ */
+export async function uploadPdfToDrive(params: {
+  token: string;
+  doc: PdfDocumentMeta;
+  blob: Blob;
+  folderId?: string;
+  existingFileId?: string;
+  onProgress?: (percent: number, status: string) => void;
+}): Promise<{ fileId: string; folderId: string; modifiedTime?: string }> {
+  const { token, doc, blob, existingFileId, onProgress } = params;
+  onProgress?.(2, 'Preparing Google Drive folder…');
+  const folderId = await findOrCreateFolioSyncFolder(token, params.folderId);
+
+  const safeName = sanitizeDriveFileName(doc.fileName || doc.title);
+  const totalBytes = blob.size;
+  const metadata: Record<string, unknown> = {
+    name: safeName,
+    mimeType: DRIVE_PDF_MIME,
+    appProperties: {
+      folioDocId: doc.id,
+      pageCount: String(doc.pageCount || 0),
+    },
+  };
+  if (!existingFileId) {
+    metadata.parents = [folderId];
+  }
+
+  const initUrl = existingFileId
+    ? `${DRIVE_UPLOAD_API}/files/${encodeURIComponent(existingFileId)}?uploadType=resumable&fields=id,modifiedTime`
+    : `${DRIVE_UPLOAD_API}/files?uploadType=resumable&fields=id,modifiedTime`;
+
+  onProgress?.(5, `Starting upload for ${doc.title}…`);
+  const initRes = await fetch(initUrl, {
+    method: existingFileId ? 'PATCH' : 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json; charset=UTF-8',
+      'X-Upload-Content-Type': DRIVE_PDF_MIME,
+      'X-Upload-Content-Length': String(totalBytes),
+    },
+    body: JSON.stringify(metadata),
+  });
+  await assertOk(initRes, 'Could not start Google Drive upload');
+
+  const sessionUrl = initRes.headers.get('Location');
+  if (!sessionUrl) {
+    throw new Error('Google Drive did not return an upload session URL.');
+  }
+
+  if (totalBytes === 0) {
+    const emptyRes = await fetch(sessionUrl, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': DRIVE_PDF_MIME,
+        'Content-Length': '0',
+      },
+      body: blob,
+    });
+    await assertOk(emptyRes, 'Google Drive upload failed');
+    const finalData = (await emptyRes.json()) as { id: string; modifiedTime?: string };
+    return { fileId: finalData.id, folderId, modifiedTime: finalData.modifiedTime };
+  }
+
+  let offset = 0;
+  let completedData: { id?: string; modifiedTime?: string } | null = null;
+
+  while (offset < totalBytes) {
+    const endExclusive = Math.min(offset + DRIVE_UPLOAD_CHUNK_BYTES, totalBytes);
+    const chunk = blob.slice(offset, endExclusive, DRIVE_PDF_MIME);
+    const rangeHeader = buildContentRangeHeader(offset, endExclusive - 1, totalBytes);
+    const startPct = computeUploadProgress(offset, totalBytes);
+    onProgress?.(Math.max(5, startPct), `Uploading to Google Drive (${startPct}%)…`);
+
+    const putRes = await fetch(sessionUrl, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': DRIVE_PDF_MIME,
+        'Content-Range': rangeHeader,
+      },
+      body: chunk,
+    });
+
+    if (putRes.status === 308) {
+      const rangeEnd = parseResumableRangeEnd(putRes.headers.get('Range'));
+      offset = rangeEnd !== null ? rangeEnd + 1 : endExclusive;
+      const pct = computeUploadProgress(offset, totalBytes);
+      onProgress?.(pct, `Uploading to Google Drive (${pct}%)…`);
+      continue;
+    }
+
+    await assertOk(putRes, 'Google Drive chunk upload failed');
+    completedData = (await putRes.json()) as { id?: string; modifiedTime?: string };
+    offset = totalBytes;
+  }
+
+  if (!completedData?.id) {
+    throw new Error('Google Drive finished uploading without returning a file ID.');
+  }
+  onProgress?.(100, 'Uploaded to Google Drive.');
+  return { fileId: completedData.id, folderId, modifiedTime: completedData.modifiedTime };
+}
+
+/**
+ * Streams a PDF binary from Google Drive with progress updates so it can be cached
+ * directly inside IndexedDB for offline reading on Android and desktop.
+ */
+export async function downloadPdfFromDrive(params: {
+  token: string;
+  fileId: string;
+  expectedSize?: number;
+  title?: string;
+  onProgress?: (percent: number, status: string) => void;
+}): Promise<Blob> {
+  const { token, fileId, expectedSize = 0, title = 'PDF', onProgress } = params;
+  onProgress?.(2, `Connecting to Google Drive for ${title}…`);
+
+  const res = await fetch(`${DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  await assertOk(res, 'Could not download PDF from Google Drive');
+
+  const headerLength = Number.parseInt(res.headers.get('Content-Length') || '0', 10);
+  const totalBytes = headerLength > 0 ? headerLength : expectedSize;
+
+  if (!res.body) {
+    const blob = await res.blob();
+    onProgress?.(100, 'Saved offline.');
+    return blob.type === DRIVE_PDF_MIME ? blob : new Blob([blob], { type: DRIVE_PDF_MIME });
+  }
+
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let received = 0;
+  let lastReportedPct = -1;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      chunks.push(value);
+      received += value.byteLength;
+      if (totalBytes > 0) {
+        const pct = computeUploadProgress(received, totalBytes);
+        if (pct !== lastReportedPct) {
+          lastReportedPct = pct;
+          onProgress?.(pct, `Caching ${title} offline (${pct}%)…`);
+        }
+      }
+    }
+  }
+
+  onProgress?.(100, 'Caching in browser storage…');
+  return new Blob(chunks as BlobPart[], { type: DRIVE_PDF_MIME });
+}
+
+export async function deleteDrivePdf(token: string, fileId: string): Promise<void> {
+  const res = await fetch(`${DRIVE_API}/files/${encodeURIComponent(fileId)}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (res.status === 204 || res.ok) return;
+  await assertOk(res, 'Could not delete file from Google Drive');
+}
