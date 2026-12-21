@@ -6,10 +6,11 @@ import {
   mergeAnnotationSets,
   shouldBlockHeavyTransfer,
   computeChunkPlan,
+  computeRepoSummary,
   sanitizeRepoFileName,
   isValidRepoSegment,
 } from './syncMerge';
-import type { AnnotationRecord, PdfDocumentMeta } from '../types';
+import type { AnnotationRecord, PdfDocumentMeta, SyncConfig } from '../types';
 
 test('parsePageRange handles single pages, ranges, deduplication, and ordering', () => {
   const r = parsePageRange('10-12, 3, 11-14', 20);
@@ -159,4 +160,75 @@ test('computeChunkPlan and path sanitizers handle 400MB PDFs safely', () => {
   assert.equal(isValidRepoSegment('foliosync-notes'), true);
   assert.equal(isValidRepoSegment('../evil'), false);
   assert.equal(isValidRepoSegment('owner/repo'), false);
+});
+
+test('computeRepoSummary aggregates verified repository sizes and synced file counts', () => {
+  const docs: PdfDocumentMeta[] = [
+    {
+      id: 'd1',
+      title: 'Atlas',
+      fileName: 'atlas.pdf',
+      sizeBytes: 2048,
+      pageCount: 12,
+      lastPage: 1,
+      lastOpenedAt: 1,
+      createdAt: 1,
+      updatedAt: 1,
+      hasLocalFile: true,
+      hasRemotePdf: true,
+      notesSyncedAt: 100,
+      indexedPages: 12,
+    },
+    {
+      id: 'd2',
+      title: 'Manual',
+      fileName: 'manual.pdf',
+      sizeBytes: 4096,
+      pageCount: 40,
+      lastPage: 1,
+      lastOpenedAt: 1,
+      createdAt: 1,
+      updatedAt: 1,
+      hasLocalFile: true,
+      indexedPages: 0,
+    },
+  ];
+  const cfg: SyncConfig = {
+    githubOwner: 'reader',
+    notesRepo: 'foliosync-notes',
+    pdfRepo: 'foliosync-pdfs',
+    pagesRepo: 'foliosync-app',
+    branch: 'main',
+    rememberToken: false,
+    notesOnlySync: true,
+    pausePdfOnCellular: true,
+    notesRepoSizeBytes: 64 * 1024,
+    pdfRepoSizeBytes: 512 * 1024,
+    lastSyncedNoteFiles: 2,
+    lastSyncedPushedFiles: 1,
+    lastSyncedPdfFiles: 1,
+  };
+  const verified = computeRepoSummary({ config: cfg, documents: docs });
+  assert.equal(verified.hasVerifiedSize, true);
+  assert.equal(verified.totalRepoBytes, (64 + 512) * 1024);
+  assert.equal(verified.syncedNoteFiles, 2);
+  assert.equal(verified.pushedNoteFiles, 1);
+  assert.equal(verified.syncedPdfFiles, 1);
+  assert.equal(verified.totalSyncedFiles, 3);
+  assert.equal(verified.localLibraryBytes, 6144);
+
+  const unverified = computeRepoSummary({
+    config: {
+      ...cfg,
+      notesRepoSizeBytes: undefined,
+      pdfRepoSizeBytes: undefined,
+      lastSyncedNoteFiles: undefined,
+      lastSyncedPdfFiles: undefined,
+    },
+    documents: docs,
+  });
+  assert.equal(unverified.hasVerifiedSize, false);
+  assert.equal(unverified.totalRepoBytes, 2048);
+  assert.equal(unverified.syncedNoteFiles, 1);
+  assert.equal(unverified.syncedPdfFiles, 1);
 });

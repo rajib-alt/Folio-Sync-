@@ -33,6 +33,40 @@ export interface AnnotationRecord {
   deleted?: boolean;
 }
 
+export interface BookmarkEntry {
+  page: number; // 1-indexed
+  label?: string;
+  createdAt: number;
+}
+
+export type OcrLanguage = 'eng' | 'ben' | 'eng+ben';
+
+export type TutorSubject = 'bangla' | 'english' | 'math' | 'gk';
+
+export interface TutorMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  createdAt: number;
+  contextLabel?: string;
+}
+
+export interface TutorQuizQuestion {
+  question: string;
+  options: string[];
+  correctIndex: number;
+  explanation: string;
+}
+
+export interface SubjectCustomResource {
+  id: string;
+  subject: TutorSubject;
+  title: string;
+  note?: string;
+  url?: string;
+  createdAt: number;
+}
+
 export interface PdfDocumentMeta {
   id: string;
   title: string;
@@ -57,8 +91,14 @@ export interface PdfDocumentMeta {
   indexedPages: number;
   /** Optional OCR / photo description tags for search */
   tags?: string[];
+  /** Quick page bookmarks for this document */
+  bookmarks?: BookmarkEntry[];
   /** Timestamp when notes sidecar was last synced with GitHub */
   notesSyncedAt?: number;
+  /** Accumulated active reading time in milliseconds */
+  readingTimeMs?: number;
+  /** Timestamp when document was completed (auto on last page or toggled manually) */
+  completedAt?: number;
 }
 
 export interface PageTextEntry {
@@ -94,6 +134,11 @@ export interface SyncConfig {
   /** Default true: never download/upload heavy PDFs on cellular / save-data */
   pausePdfOnCellular: boolean;
   lastSyncedAt?: number;
+  notesRepoSizeBytes?: number;
+  pdfRepoSizeBytes?: number;
+  lastSyncedNoteFiles?: number;
+  lastSyncedPushedFiles?: number;
+  lastSyncedPdfFiles?: number;
 }
 
 export interface SyncQueueItem {

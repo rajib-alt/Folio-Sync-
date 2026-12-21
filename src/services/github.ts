@@ -13,6 +13,7 @@ interface GitHubRepoInfo {
   fullName: string;
   isPrivate: boolean;
   defaultBranch: string;
+  sizeBytes: number;
 }
 
 export interface VerifyResult {
@@ -123,12 +124,14 @@ export async function verifyTokenAndRepos(
       full_name: string;
       private: boolean;
       default_branch: string;
+      size?: number;
     };
     return {
       name: data.name,
       fullName: data.full_name,
       isPrivate: Boolean(data.private),
       defaultBranch: data.default_branch || 'main',
+      sizeBytes: Math.max(0, (data.size || 0) * 1024),
     };
   };
 

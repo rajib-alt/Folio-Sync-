@@ -4,9 +4,10 @@ import type { AnnotationRecord, ExportOptions, PageTextEntry } from '../types';
 import { ANNOTATION_COLORS } from '../types';
 import { parsePageRange } from '../utils/pageRange';
 
-// Configure PDF.js worker using local bundled asset (works 100% offline & on GitHub Pages)
-const workerUrl = `${import.meta.env.BASE_URL}pdf.worker.min.mjs`;
-pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl;
+// Configure PDF.js worker using local bundled asset (works 100% offline & on any GitHub Pages subpath)
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('pdf.worker.min.mjs', document.baseURI).href;
+}
 
 export interface OpenedPdfHandle {
   doc: pdfjsLib.PDFDocumentProxy;

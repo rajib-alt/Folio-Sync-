@@ -65,8 +65,7 @@ export async function hashFileQuick(blob: Blob): Promise<string> {
   return (h >>> 0).toString(16).padStart(8, '0');
 }
 
-export function buildGitHubPagesWorkflow(pagesRepoName: string): string {
-  const safeRepo = pagesRepoName.trim() || 'foliosync-app';
+export function buildGitHubPagesWorkflow(_pagesRepoName?: string): string {
   return `name: Deploy FolioSync to GitHub Pages
 
 on:
@@ -94,11 +93,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-      - run: npm ci
-      - run: npm run build
-        env:
-          VITE_BASE: /${safeRepo}/
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+      - name: Build static site
+        run: npm run build
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

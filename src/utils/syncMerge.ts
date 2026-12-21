@@ -1,4 +1,4 @@
-import type { AnnotationRecord } from '../types';
+import type { AnnotationRecord, PdfDocumentMeta, RemotePdfEntry, SyncConfig } from '../types';
 
 /**
  * Conflict-safe Last-Write-Wins merge for offline-first annotation sync.
@@ -105,4 +105,85 @@ export function isValidRepoSegment(value: string): boolean {
   if (!trimmed || trimmed.length > 100) return false;
   if (trimmed === '.' || trimmed === '..') return false;
   return /^[A-Za-z0-9._-]+$/.test(trimmed);
+}
+
+export interface RepoSummaryStats {
+  totalRepoBytes: number;
+  notesRepoBytes: number | null;
+  pdfRepoBytes: number | null;
+  hasVerifiedSize: boolean;
+  localLibraryBytes: number;
+  syncedNoteFiles: number;
+  pushedNoteFiles: number;
+  syncedPdfFiles: number;
+  totalSyncedFiles: number;
+}
+
+/**
+ * Computes combined repository storage size and last synced file counts
+ * from verified GitHub metadata, listed remote PDFs, and local library state.
+ */
+export function computeRepoSummary(params: {
+  config: SyncConfig;
+  documents: PdfDocumentMeta[];
+  remoteEntries?: RemotePdfEntry[] | null;
+}): RepoSummaryStats {
+  const { config, documents, remoteEntries } = params;
+
+  const notesRepoBytes =
+    typeof config.notesRepoSizeBytes === 'number' && Number.isFinite(config.notesRepoSizeBytes)
+      ? Math.max(0, config.notesRepoSizeBytes)
+      : null;
+
+  const listedPdfBytes =
+    Array.isArray(remoteEntries) && remoteEntries.length > 0
+      ? remoteEntries.reduce((sum, e) => sum + Math.max(0, e.sizeBytes || 0), 0)
+      : null;
+
+  const pdfRepoBytes =
+    typeof config.pdfRepoSizeBytes === 'number' && Number.isFinite(config.pdfRepoSizeBytes)
+      ? Math.max(0, config.pdfRepoSizeBytes)
+      : listedPdfBytes;
+
+  const hasVerifiedSize = notesRepoBytes !== null || pdfRepoBytes !== null;
+
+  const knownRemoteDocBytes = documents
+    .filter((d) => d.hasRemotePdf)
+    .reduce((sum, d) => sum + Math.max(0, d.sizeBytes || 0), 0);
+
+  const totalRepoBytes = hasVerifiedSize
+    ? (notesRepoBytes ?? 0) + (pdfRepoBytes ?? 0)
+    : knownRemoteDocBytes;
+
+  const localLibraryBytes = documents
+    .filter((d) => d.hasLocalFile)
+    .reduce((sum, d) => sum + Math.max(0, d.sizeBytes || 0), 0);
+
+  const docSyncedNoteCount = documents.filter((d) => Boolean(d.notesSyncedAt)).length;
+  const syncedNoteFiles =
+    typeof config.lastSyncedNoteFiles === 'number'
+      ? Math.max(config.lastSyncedNoteFiles, docSyncedNoteCount)
+      : docSyncedNoteCount;
+
+  const pushedNoteFiles =
+    typeof config.lastSyncedPushedFiles === 'number' ? Math.max(0, config.lastSyncedPushedFiles) : 0;
+
+  const docRemotePdfCount = documents.filter((d) => Boolean(d.hasRemotePdf)).length;
+  const syncedPdfFiles = Array.isArray(remoteEntries)
+    ? remoteEntries.length
+    : typeof config.lastSyncedPdfFiles === 'number'
+      ? Math.max(config.lastSyncedPdfFiles, docRemotePdfCount)
+      : docRemotePdfCount;
+
+  return {
+    totalRepoBytes,
+    notesRepoBytes,
+    pdfRepoBytes,
+    hasVerifiedSize,
+    localLibraryBytes,
+    syncedNoteFiles,
+    pushedNoteFiles,
+    syncedPdfFiles,
+    totalSyncedFiles: syncedNoteFiles + syncedPdfFiles,
+  };
 }

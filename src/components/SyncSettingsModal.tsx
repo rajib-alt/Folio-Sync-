@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import type { PdfDocumentMeta, RemotePdfEntry, SyncConfig } from '../types';
 import { buildGitHubPagesWorkflow, formatBytes, formatRelativeTime } from '../utils/format';
-import { shouldBlockHeavyTransfer } from '../utils/syncMerge';
+import { computeRepoSummary, shouldBlockHeavyTransfer } from '../utils/syncMerge';
 import { listRemotePdfs, verifyTokenAndRepos } from '../services/github';
 
 interface SyncSettingsModalProps {
@@ -79,6 +79,12 @@ export function SyncSettingsModal({
     saveData,
   });
 
+  const repoSummary = computeRepoSummary({
+    config: draftConfig,
+    documents,
+    remoteEntries,
+  });
+
   const handleSave = () => {
     onSaveConfig(draftConfig, draftToken);
     setStatusMsg('Settings saved locally.');
@@ -91,7 +97,12 @@ export function SyncSettingsModal({
     setStatusMsg(null);
     try {
       const res = await verifyTokenAndRepos(draftToken, draftConfig);
-      const nextCfg = { ...draftConfig, githubOwner: draftConfig.githubOwner.trim() || res.login };
+      const nextCfg: SyncConfig = {
+        ...draftConfig,
+        githubOwner: draftConfig.githubOwner.trim() || res.login,
+        ...(res.notesRepo ? { notesRepoSizeBytes: res.notesRepo.sizeBytes } : {}),
+        ...(res.pdfRepo ? { pdfRepoSizeBytes: res.pdfRepo.sizeBytes } : {}),
+      };
       setDraftConfig(nextCfg);
       onSaveConfig(nextCfg, draftToken);
       const parts = [`Signed in as ${res.login}`];
@@ -129,6 +140,12 @@ export function SyncSettingsModal({
     try {
       const items = await listRemotePdfs(draftToken, draftConfig);
       setRemoteEntries(items);
+      const nextCfg: SyncConfig = {
+        ...draftConfig,
+        lastSyncedPdfFiles: items.length,
+      };
+      setDraftConfig(nextCfg);
+      onSaveConfig(nextCfg, draftToken);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not load remote PDFs.');
     } finally {
@@ -208,6 +225,58 @@ export function SyncSettingsModal({
         </div>
 
         <div className="flex-1 overflow-y-auto studio-scroll p-5 space-y-5">
+          {/* Repository & Last Sync Summary Card */}
+          <section
+            aria-label="Repository and sync summary"
+            data-testid="sync-summary-card"
+            className="rounded-xl border border-[#E5E3DC] dark:border-[#2E2C28] bg-[#F8F7F4] dark:bg-[#161513] p-4 grid grid-cols-1 sm:grid-cols-2 gap-4 sm:gap-6"
+          >
+            <div className="space-y-1">
+              <div className="text-xs text-[#62605A] dark:text-[#9A968C]">
+                Total repository size
+              </div>
+              <div className="font-mono-tabular text-xl font-medium text-[#1C1B18] dark:text-[#ECEAE4]">
+                {repoSummary.hasVerifiedSize
+                  ? formatBytes(repoSummary.totalRepoBytes)
+                  : repoSummary.totalRepoBytes > 0
+                    ? formatBytes(repoSummary.totalRepoBytes)
+                    : 'Not verified'}
+              </div>
+              <div className="text-[11px] text-[#62605A] dark:text-[#9A968C] tabular-nums">
+                {repoSummary.hasVerifiedSize ? (
+                  <>
+                    Notes: {repoSummary.notesRepoBytes !== null ? formatBytes(repoSummary.notesRepoBytes) : '—'}
+                    <span aria-hidden="true"> · </span>
+                    PDFs: {repoSummary.pdfRepoBytes !== null ? formatBytes(repoSummary.pdfRepoBytes) : '—'}
+                  </>
+                ) : (
+                  <>
+                    Local PDFs: {formatBytes(repoSummary.localLibraryBytes)}
+                    <span aria-hidden="true"> · </span>
+                    Verify access to fetch repo totals
+                  </>
+                )}
+              </div>
+            </div>
+
+            <div className="space-y-1 sm:border-l sm:border-[#E5E3DC] sm:dark:border-[#2E2C28] sm:pl-6">
+              <div className="text-xs text-[#62605A] dark:text-[#9A968C]">
+                Last synced files
+              </div>
+              <div className="font-mono-tabular text-xl font-medium text-[#1C1B18] dark:text-[#ECEAE4]">
+                {repoSummary.totalSyncedFiles} file{repoSummary.totalSyncedFiles === 1 ? '' : 's'}
+              </div>
+              <div className="text-[11px] text-[#62605A] dark:text-[#9A968C] tabular-nums">
+                {repoSummary.syncedNoteFiles} note{repoSummary.syncedNoteFiles === 1 ? '' : 's'}
+                {repoSummary.pushedNoteFiles > 0 ? ` (${repoSummary.pushedNoteFiles} updated)` : ''}
+                <span aria-hidden="true"> · </span>
+                {repoSummary.syncedPdfFiles} PDF{repoSummary.syncedPdfFiles === 1 ? '' : 's'}
+                <span aria-hidden="true"> · </span>
+                {formatRelativeTime(draftConfig.lastSyncedAt)}
+              </div>
+            </div>
+          </section>
+
           {tab === 'sync' && (
             <>
               <div className="space-y-3">

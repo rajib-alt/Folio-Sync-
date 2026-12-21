@@ -38,8 +38,11 @@ import { getQuickPageCount } from './services/pdfEngine';
 import { generateSampleAtlas } from './services/samplePdf';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { generateId, hashFileQuick } from './utils/format';
+import { removePageBookmark, togglePageBookmark, updateBookmarkLabel } from './utils/bookmarks';
 import { shouldBlockHeavyTransfer } from './utils/syncMerge';
 import { LibraryView } from './components/LibraryView';
+import { StatsView } from './components/StatsView';
+import { TutorView, type TutorContextPayload } from './components/TutorView';
 import { ReaderView } from './components/ReaderView';
 import { SearchModal } from './components/SearchModal';
 import { PrintExportModal } from './components/PrintExportModal';
@@ -64,6 +67,8 @@ export default function App() {
   const [storageInfo, setStorageInfo] = useState({ usage: 0, quota: 0 });
 
   const [activeDocId, setActiveDocId] = useState<string | null>(null);
+  const [activeView, setActiveView] = useState<'library' | 'stats' | 'tutor'>('library');
+  const [tutorContext, setTutorContext] = useState<TutorContextPayload | null>(null);
   const [activeBlob, setActiveBlob] = useState<Blob | null>(null);
   const [jumpTarget, setJumpTarget] = useState<{ page: number; annotationId?: string | null } | null>(null);
 
@@ -262,16 +267,130 @@ export default function App() {
   const handlePageChange = useCallback(
     async (page: number) => {
       if (!activeDocId) return;
-      setDocuments((prev) =>
-        prev.map((d) => (d.id === activeDocId && d.lastPage !== page ? { ...d, lastPage: page } : d))
-      );
       const doc = documents.find((d) => d.id === activeDocId);
-      if (doc && doc.lastPage !== page) {
-        await saveDocument({ ...doc, lastPage: page, updatedAt: Date.now() });
-      }
+      if (!doc) return;
+      const reachedEnd = doc.pageCount > 0 && page >= doc.pageCount;
+      const needsCompleted = reachedEnd && !doc.completedAt;
+      if (doc.lastPage === page && !needsCompleted) return;
+      const updated: PdfDocumentMeta = {
+        ...doc,
+        lastPage: page,
+        ...(needsCompleted ? { completedAt: Date.now() } : {}),
+        updatedAt: Date.now(),
+      };
+      setDocuments((prev) => prev.map((d) => (d.id === activeDocId ? updated : d)));
+      await saveDocument(updated);
     },
     [activeDocId, documents]
   );
+
+  const handleToggleCompleted = useCallback(
+    async (docId: string) => {
+      const doc = documents.find((d) => d.id === docId);
+      if (!doc) return;
+      const currentlyCompleted = Boolean(doc.completedAt) || (doc.pageCount > 0 && doc.lastPage >= doc.pageCount);
+      const updated: PdfDocumentMeta = {
+        ...doc,
+        completedAt: currentlyCompleted ? undefined : Date.now(),
+        lastPage: currentlyCompleted && doc.lastPage >= doc.pageCount && doc.pageCount > 1 ? doc.pageCount - 1 : doc.lastPage,
+        updatedAt: Date.now(),
+      };
+      setDocuments((prev) => prev.map((d) => (d.id === docId ? updated : d)));
+      await saveDocument(updated);
+      showToast(currentlyCompleted ? `Marked “${doc.title}” as in progress.` : `Marked “${doc.title}” completed.`);
+    },
+    [documents, showToast]
+  );
+
+  const handleToggleBookmark = useCallback(
+    async (docId: string, page: number) => {
+      const doc = documents.find((d) => d.id === docId);
+      if (!doc) return;
+      const { bookmarks, added } = togglePageBookmark(doc.bookmarks, page);
+      const updated: PdfDocumentMeta = { ...doc, bookmarks, updatedAt: Date.now() };
+      setDocuments((prev) => prev.map((d) => (d.id === docId ? updated : d)));
+      await saveDocument(updated);
+      showToast(added ? `Bookmarked page ${page}.` : `Removed bookmark on page ${page}.`);
+    },
+    [documents, showToast]
+  );
+
+  const handleUpdateBookmarkLabel = useCallback(
+    async (docId: string, page: number, label: string) => {
+      const doc = documents.find((d) => d.id === docId);
+      if (!doc) return;
+      const bookmarks = updateBookmarkLabel(doc.bookmarks, page, label);
+      const updated: PdfDocumentMeta = { ...doc, bookmarks, updatedAt: Date.now() };
+      setDocuments((prev) => prev.map((d) => (d.id === docId ? updated : d)));
+      await saveDocument(updated);
+    },
+    [documents]
+  );
+
+  const handleRemoveBookmark = useCallback(
+    async (docId: string, page: number) => {
+      const doc = documents.find((d) => d.id === docId);
+      if (!doc) return;
+      const bookmarks = removePageBookmark(doc.bookmarks, page);
+      const updated: PdfDocumentMeta = { ...doc, bookmarks, updatedAt: Date.now() };
+      setDocuments((prev) => prev.map((d) => (d.id === docId ? updated : d)));
+      await saveDocument(updated);
+      showToast(`Removed bookmark on page ${page}.`);
+    },
+    [documents, showToast]
+  );
+
+  const handleAskTutorWithText = useCallback((label: string, text: string) => {
+    setTutorContext({ label, text });
+    setActiveDocId(null);
+    setActiveBlob(null);
+    setJumpTarget(null);
+    setActiveView('tutor');
+  }, []);
+
+  // Track real active reading time while a document is open and tab is visible
+  const docsRef = useRef(documents);
+  docsRef.current = documents;
+  useEffect(() => {
+    if (!activeDocId) return;
+    let sessionStart = document.visibilityState === 'visible' ? Date.now() : 0;
+
+    const flushElapsed = () => {
+      if (!sessionStart) return;
+      const now = Date.now();
+      const delta = now - sessionStart;
+      sessionStart = document.visibilityState === 'visible' ? now : 0;
+      if (delta < 1000) return;
+
+      const current = docsRef.current.find((d) => d.id === activeDocId);
+      if (!current) return;
+      const updated: PdfDocumentMeta = {
+        ...current,
+        readingTimeMs: (current.readingTimeMs || 0) + delta,
+        updatedAt: now,
+      };
+      setDocuments((prev) => prev.map((d) => (d.id === activeDocId ? updated : d)));
+      saveDocument(updated);
+    };
+
+    const interval = window.setInterval(flushElapsed, 15000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        flushElapsed();
+      } else {
+        sessionStart = Date.now();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', flushElapsed);
+
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', flushElapsed);
+      flushElapsed();
+    };
+  }, [activeDocId]);
 
   const handlePageTextsBatch = useCallback(
     async (docId: string, entries: PageTextEntry[], lastPage: number) => {
@@ -345,7 +464,14 @@ export default function App() {
       getSyncQueue(),
     ]);
     const now = Date.now();
-    const nextCfg = { ...syncConfig, lastSyncedAt: now };
+    const remotePdfCount = freshDocs.filter((d) => d.hasRemotePdf).length;
+    const nextCfg: SyncConfig = {
+      ...syncConfig,
+      lastSyncedAt: now,
+      lastSyncedNoteFiles: syncedDocs,
+      lastSyncedPushedFiles: pushedDocs,
+      lastSyncedPdfFiles: Math.max(syncConfig.lastSyncedPdfFiles ?? 0, remotePdfCount),
+    };
     setSyncConfig(nextCfg);
     persistSyncConfig(nextCfg);
     setDocuments(freshDocs);
@@ -396,7 +522,15 @@ export default function App() {
           updatedAt: Date.now(),
         };
         await saveDocument(updated);
-        setDocuments((prev) => prev.map((d) => (d.id === doc.id ? updated : d)));
+        const nextDocs = documents.map((d) => (d.id === doc.id ? updated : d));
+        setDocuments(nextDocs);
+        const nextCfg: SyncConfig = {
+          ...syncConfig,
+          lastSyncedAt: Date.now(),
+          lastSyncedPdfFiles: nextDocs.filter((d) => d.hasRemotePdf).length,
+        };
+        setSyncConfig(nextCfg);
+        persistSyncConfig(nextCfg);
         showToast(`Uploaded “${doc.title}” to private PDF repo.`);
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'PDF upload failed.');
@@ -405,7 +539,7 @@ export default function App() {
         setTransferProgress(null);
       }
     },
-    [isOnline, syncConfig, connectionType, saveData, token, showToast]
+    [isOnline, syncConfig, connectionType, saveData, token, documents, showToast]
   );
 
   const handleDownloadPdf = useCallback(
@@ -543,15 +677,16 @@ export default function App() {
     <div className="h-full flex flex-col bg-[#F8F7F4] dark:bg-[#141413] text-[#1C1B18] dark:text-[#ECEAE4]">
       {/* Top Bar Contract (Library view) */}
       {!activeDoc && (
-        <header className="no-print shrink-0 h-16 px-4 sm:px-8 border-b border-[#E5E3DC] dark:border-[#2E2C28] bg-[#F8F7F4]/95 dark:bg-[#141413]/95 backdrop-blur-md flex items-center justify-between gap-8">
+        <header className="no-print shrink-0 h-16 px-3.5 sm:px-8 border-b border-[#E5E3DC] dark:border-[#2E2C28] bg-[#F8F7F4]/95 dark:bg-[#141413]/95 backdrop-blur-md flex items-center justify-between gap-2 sm:gap-8">
           {/* Zone 1: Single text wordmark */}
           <a
             href="#library"
             onClick={(e) => {
               e.preventDefault();
               setActiveDocId(null);
+              setActiveView('library');
             }}
-            className="font-display text-xl font-semibold tracking-tight text-[#1C1B18] dark:text-[#ECEAE4] whitespace-nowrap shrink-0"
+            className="font-display text-lg sm:text-xl font-semibold tracking-tight text-[#1C1B18] dark:text-[#ECEAE4] whitespace-nowrap shrink-0"
           >
             FolioSync
           </a>
@@ -560,10 +695,39 @@ export default function App() {
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-[#62605A] dark:text-[#9A968C]">
             <button
               type="button"
-              onClick={() => setActiveDocId(null)}
-              className="hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] transition-colors whitespace-nowrap shrink-0"
+              onClick={() => {
+                setActiveDocId(null);
+                setActiveView('library');
+              }}
+              className={`hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] transition-colors whitespace-nowrap shrink-0 ${
+                activeView === 'library' ? 'text-[#1C1B18] dark:text-[#ECEAE4] underline underline-offset-8 decoration-[#1B5E63] dark:decoration-[#5EB5BC]' : ''
+              }`}
             >
               Library
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveDocId(null);
+                setActiveView('stats');
+              }}
+              className={`hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] transition-colors whitespace-nowrap shrink-0 ${
+                activeView === 'stats' ? 'text-[#1C1B18] dark:text-[#ECEAE4] underline underline-offset-8 decoration-[#1B5E63] dark:decoration-[#5EB5BC]' : ''
+              }`}
+            >
+              Stats
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveDocId(null);
+                setActiveView('tutor');
+              }}
+              className={`hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] transition-colors whitespace-nowrap shrink-0 ${
+                activeView === 'tutor' ? 'text-[#1C1B18] dark:text-[#ECEAE4] underline underline-offset-8 decoration-[#1B5E63] dark:decoration-[#5EB5BC]' : ''
+              }`}
+            >
+              AI Tutor
             </button>
             <button
               type="button"
@@ -591,21 +755,40 @@ export default function App() {
           </nav>
 
           {/* Zone 3: 1 primary action */}
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1 sm:gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setActiveView((v) => (v === 'tutor' ? 'library' : 'tutor'))}
+              className={`md:hidden text-xs font-medium px-2 py-2 whitespace-nowrap shrink-0 ${
+                activeView === 'tutor'
+                  ? 'text-[#1B5E63] dark:text-[#5EB5BC]'
+                  : 'text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4]'
+              }`}
+            >
+              Tutor
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveView((v) => (v === 'stats' ? 'library' : 'stats'))}
+              className="md:hidden text-xs font-medium text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] px-2 py-2 whitespace-nowrap shrink-0"
+            >
+              {activeView === 'stats' ? 'Library' : 'Stats'}
+            </button>
             <button
               type="button"
               onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
               aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-              className="md:hidden p-2 rounded-lg text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4]"
+              className="md:hidden p-1.5 rounded-lg text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4]"
             >
               {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
             <button
               type="button"
               onClick={() => setSyncOpen(true)}
-              className="rounded-lg bg-[#1C1B18] dark:bg-[#ECEAE4] text-white dark:text-[#141413] px-4 py-2 text-xs font-medium hover:opacity-90 transition-opacity whitespace-nowrap shrink-0 min-h-[40px]"
+              className="rounded-lg bg-[#1C1B18] dark:bg-[#ECEAE4] text-white dark:text-[#141413] px-3 sm:px-4 py-2 text-xs font-medium hover:opacity-90 transition-opacity whitespace-nowrap shrink-0 min-h-[38px] sm:min-h-[40px]"
             >
-              {token ? 'Sync Notes' : 'Connect GitHub'}
+              <span className="sm:hidden">{token ? 'Sync' : 'GitHub'}</span>
+              <span className="hidden sm:inline">{token ? 'Sync Notes' : 'Connect GitHub'}</span>
             </button>
           </div>
         </header>
@@ -633,6 +816,25 @@ export default function App() {
           onOpenSearch={() => setSearchOpen(true)}
           onOpenPrint={() => openPrintForDoc(activeDoc)}
           onDownloadRemotePdf={() => setSyncOpen(true)}
+          onToggleBookmark={handleToggleBookmark}
+          onUpdateBookmarkLabel={handleUpdateBookmarkLabel}
+          onRemoveBookmark={handleRemoveBookmark}
+          onAskTutorWithText={handleAskTutorWithText}
+        />
+      ) : activeView === 'tutor' ? (
+        <TutorView
+          initialContext={tutorContext}
+          onClearContext={() => setTutorContext(null)}
+          onBackToLibrary={() => setActiveView('library')}
+          onNotify={showToast}
+        />
+      ) : activeView === 'stats' ? (
+        <StatsView
+          documents={documents}
+          annotations={annotations}
+          onBackToLibrary={() => setActiveView('library')}
+          onOpenDoc={(id) => openDocument(id)}
+          onToggleCompleted={handleToggleCompleted}
         />
       ) : (
         <LibraryView
