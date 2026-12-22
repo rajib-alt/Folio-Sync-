@@ -41,31 +41,7 @@ export interface BookmarkEntry {
 
 export type OcrLanguage = 'eng' | 'ben' | 'eng+ben';
 
-export type TutorSubject = 'bangla' | 'english' | 'math' | 'gk';
-
-export interface TutorMessage {
-  id: string;
-  role: 'user' | 'assistant';
-  text: string;
-  createdAt: number;
-  contextLabel?: string;
-}
-
-export interface TutorQuizQuestion {
-  question: string;
-  options: string[];
-  correctIndex: number;
-  explanation: string;
-}
-
-export interface SubjectCustomResource {
-  id: string;
-  subject: TutorSubject;
-  title: string;
-  note?: string;
-  url?: string;
-  createdAt: number;
-}
+export type LibrarySubject = 'math' | 'gk' | 'bangla' | 'english' | 'question-bank' | 'other';
 
 export interface PdfDocumentMeta {
   id: string;
@@ -99,6 +75,10 @@ export interface PdfDocumentMeta {
   readingTimeMs?: number;
   /** Timestamp when document was completed (auto on last page or toggled manually) */
   completedAt?: number;
+  /** Timestamp when lastPage was explicitly updated (for conflict-safe cross-device sync) */
+  lastPageUpdatedAt?: number;
+  /** Optional user-assigned subject shelf in LibraryView */
+  subject?: LibrarySubject;
 }
 
 export interface PageTextEntry {
@@ -139,6 +119,8 @@ export interface SyncConfig {
   lastSyncedNoteFiles?: number;
   lastSyncedPushedFiles?: number;
   lastSyncedPdfFiles?: number;
+  /** Default true: automatically push/pull lightweight notes & lastPage JSON when connected */
+  autoSyncNotes?: boolean;
 }
 
 export interface DrivePdfFile {
@@ -170,6 +152,11 @@ export interface DriveNoteSidecar {
   updatedAt: number;
   bookmarks: BookmarkEntry[];
   annotations: AnnotationRecord[];
+  lastPage?: number;
+  lastPageUpdatedAt?: number;
+  readingTimeMs?: number;
+  completedAt?: number;
+  subject?: LibrarySubject;
 }
 
 export interface DriveQuotaInfo {
@@ -239,4 +226,5 @@ export const DEFAULT_SYNC_CONFIG: SyncConfig = {
   pagesRepo: 'foliosync-app',
   notesOnlySync: true,
   pausePdfOnCellular: true,
+  autoSyncNotes: true,
 };

@@ -1,27 +1,71 @@
-import { useMemo } from 'react';
-import { ArrowLeft, BookOpen, CheckCircle2, Circle } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { ArrowLeft, BookOpen, CheckCircle2, Circle, Flame, Layers, Settings2 } from 'lucide-react';
 import type { AnnotationRecord, PdfDocumentMeta } from '../types';
 import { computeReadingStats, formatReadingDuration } from '../utils/readingStats';
 import { formatRelativeTime } from '../utils/format';
+import {
+  computeStudyGoalSnapshot,
+  type StudyActivityMap,
+  type StudyGoalsConfig,
+} from '../utils/studyGoals';
+import { buildNotebookItems } from '../utils/notebook';
+import {
+  buildFlashcardsFromNotebook,
+  loadFlashcardProgress,
+  selectDueFlashcards,
+} from '../utils/flashcards';
+import { FlashcardsModal } from './FlashcardsModal';
 
 interface StatsViewProps {
   documents: PdfDocumentMeta[];
   annotations: AnnotationRecord[];
+  studyActivity: StudyActivityMap;
+  studyGoals: StudyGoalsConfig;
+  onUpdateStudyGoals: (next: StudyGoalsConfig) => void;
   onBackToLibrary: () => void;
-  onOpenDoc: (docId: string) => void;
+  onOpenDoc: (docId: string, page?: number, annotationId?: string) => void;
   onToggleCompleted: (docId: string) => void;
 }
 
 export function StatsView({
   documents,
   annotations,
+  studyActivity,
+  studyGoals,
+  onUpdateStudyGoals,
   onBackToLibrary,
   onOpenDoc,
   onToggleCompleted,
 }: StatsViewProps) {
+  const [editingGoals, setEditingGoals] = useState(false);
+  const [draftMinutes, setDraftMinutes] = useState(String(studyGoals.dailyMinutesGoal));
+  const [draftPages, setDraftPages] = useState(String(studyGoals.dailyPagesGoal));
+  const [flashcardsOpen, setFlashcardsOpen] = useState(false);
+
   const stats = useMemo(
     () => computeReadingStats(documents, annotations),
     [documents, annotations]
+  );
+
+  const goalSnap = useMemo(
+    () => computeStudyGoalSnapshot(studyActivity, studyGoals),
+    [studyActivity, studyGoals]
+  );
+
+  const allCards = useMemo(
+    () => buildFlashcardsFromNotebook(buildNotebookItems(documents, annotations)),
+    [documents, annotations]
+  );
+
+  const dueCount = useMemo(
+    () => selectDueFlashcards(allCards, loadFlashcardProgress()).length,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [allCards, flashcardsOpen]
+  );
+
+  const maxWeekMs = useMemo(
+    () => Math.max(studyGoals.dailyMinutesGoal * 60_000, ...goalSnap.weekDays.map((d) => d.readingMs), 60_000),
+    [goalSnap.weekDays, studyGoals.dailyMinutesGoal]
   );
 
   const notesPct =
@@ -30,6 +74,16 @@ export function StatsView({
     stats.totalAnnotations > 0 ? (stats.totalHighlights / stats.totalAnnotations) * 100 : 0;
   const inkPct =
     stats.totalAnnotations > 0 ? (stats.totalInk / stats.totalAnnotations) * 100 : 0;
+
+  const handleSaveGoals = (e: React.FormEvent) => {
+    e.preventDefault();
+    const mins = Math.max(5, Math.min(480, Number.parseInt(draftMinutes, 10) || studyGoals.dailyMinutesGoal));
+    const pgs = Math.max(1, Math.min(500, Number.parseInt(draftPages, 10) || studyGoals.dailyPagesGoal));
+    onUpdateStudyGoals({ dailyMinutesGoal: mins, dailyPagesGoal: pgs });
+    setDraftMinutes(String(mins));
+    setDraftPages(String(pgs));
+    setEditingGoals(false);
+  };
 
   return (
     <main className="flex-1 overflow-y-auto studio-scroll">
@@ -52,15 +106,190 @@ export function StatsView({
               Reading statistics
             </h1>
             <p className="text-sm text-[#62605A] dark:text-[#9A968C]">
-              Active reading time, completed books, and annotation activity tracked locally on this device.
+              Daily study goals, streaks, and reading progress synced across your devices via Google Drive.
             </p>
           </div>
-          <div className="text-xs text-[#62605A] dark:text-[#9A968C] tabular-nums">
-            {stats.totalBooks} document{stats.totalBooks === 1 ? '' : 's'}
-            <span aria-hidden="true"> · </span>
-            {stats.booksInProgress} in progress
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={allCards.length === 0}
+              onClick={() => setFlashcardsOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#1B5E63] hover:bg-[#14494D] disabled:opacity-40 text-white px-3.5 py-2 text-xs font-medium transition-colors"
+            >
+              <Layers className="w-3.5 h-3.5" aria-hidden="true" />
+              Review flashcards ({dueCount} due)
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setDraftMinutes(String(studyGoals.dailyMinutesGoal));
+                setDraftPages(String(studyGoals.dailyPagesGoal));
+                setEditingGoals((v) => !v);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] px-3 py-2 text-xs font-medium text-[#1C1B18] dark:text-[#ECEAE4] hover:border-[#1B5E63]"
+            >
+              <Settings2 className="w-3.5 h-3.5" aria-hidden="true" />
+              Edit goals
+            </button>
           </div>
         </div>
+
+        {/* Inline Goal Editor */}
+        {editingGoals && (
+          <form
+            onSubmit={handleSaveGoals}
+            className="rounded-xl border border-[#1B5E63]/35 dark:border-[#5EB5BC]/40 bg-white dark:bg-[#1D1C1A] p-4 flex flex-col sm:flex-row sm:items-end gap-4"
+          >
+            <div className="flex-1">
+              <label htmlFor="goal-mins" className="block text-xs font-medium text-[#62605A] dark:text-[#9A968C] mb-1">
+                Daily minutes goal
+              </label>
+              <input
+                id="goal-mins"
+                type="number"
+                min={5}
+                max={480}
+                value={draftMinutes}
+                onChange={(e) => setDraftMinutes(e.target.value)}
+                className="w-full rounded-lg border border-[#E5E3DC] dark:border-[#2E2C28] bg-[#F8F7F4] dark:bg-[#141413] px-3 py-2 text-sm font-mono-tabular text-[#1C1B18] dark:text-[#ECEAE4]"
+              />
+            </div>
+            <div className="flex-1">
+              <label htmlFor="goal-pages" className="block text-xs font-medium text-[#62605A] dark:text-[#9A968C] mb-1">
+                Daily pages goal
+              </label>
+              <input
+                id="goal-pages"
+                type="number"
+                min={1}
+                max={500}
+                value={draftPages}
+                onChange={(e) => setDraftPages(e.target.value)}
+                className="w-full rounded-lg border border-[#E5E3DC] dark:border-[#2E2C28] bg-[#F8F7F4] dark:bg-[#141413] px-3 py-2 text-sm font-mono-tabular text-[#1C1B18] dark:text-[#ECEAE4]"
+              />
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setEditingGoals(false)}
+                className="rounded-lg border border-[#E5E3DC] dark:border-[#2E2C28] px-3 py-2 text-xs font-medium text-[#62605A] dark:text-[#9A968C]"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="rounded-lg bg-[#1B5E63] hover:bg-[#14494D] text-white px-4 py-2 text-xs font-medium"
+              >
+                Save goals
+              </button>
+            </div>
+          </form>
+        )}
+
+        {/* Daily Study Goals & Streak Panel */}
+        <section
+          aria-label="Daily study goals and streak"
+          data-testid="study-goals-section"
+          className="grid grid-cols-1 lg:grid-cols-3 gap-4"
+        >
+          {/* Streak Card */}
+          <div className="rounded-xl border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] p-5 flex flex-col justify-between gap-4">
+            <div className="flex items-center justify-between">
+              <span className="text-xs text-[#62605A] dark:text-[#9A968C]">Study streak</span>
+              <Flame className={`w-4 h-4 ${goalSnap.currentStreak > 0 ? 'text-[#D97706] dark:text-[#F5B041]' : 'text-[#9A968C]'}`} aria-hidden="true" />
+            </div>
+            <div>
+              <div
+                data-testid="stat-current-streak"
+                className="font-mono-tabular text-3xl font-medium text-[#1C1B18] dark:text-[#ECEAE4]"
+              >
+                {goalSnap.currentStreak} day{goalSnap.currentStreak === 1 ? '' : 's'}
+              </div>
+              <div className="mt-1 text-xs text-[#62605A] dark:text-[#9A968C] tabular-nums">
+                Best: {goalSnap.bestStreak}d · Active {goalSnap.activeDaysLast14}/14 days
+              </div>
+            </div>
+          </div>
+
+          {/* Today's Goals */}
+          <div className="rounded-xl border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] p-5 space-y-4">
+            <div className="text-xs text-[#62605A] dark:text-[#9A968C]">Today’s targets</div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs tabular-nums">
+                <span className="text-[#1C1B18] dark:text-[#ECEAE4] font-medium">Reading time</span>
+                <span className="font-mono-tabular text-[#62605A] dark:text-[#9A968C]">
+                  {formatReadingDuration(goalSnap.todayReadingMs)} / {goalSnap.dailyMinutesGoal}m
+                </span>
+              </div>
+              <div className="h-2 rounded-full bg-[#EFEDE8] dark:bg-[#2A2925] overflow-hidden">
+                <div
+                  className="h-full bg-[#1B5E63] dark:bg-[#5EB5BC] transition-all"
+                  style={{ width: `${goalSnap.minutesGoalPct}%` }}
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs tabular-nums">
+                <span className="text-[#1C1B18] dark:text-[#ECEAE4] font-medium">Pages turned</span>
+                <span className="font-mono-tabular text-[#62605A] dark:text-[#9A968C]">
+                  {goalSnap.todayPagesRead} / {goalSnap.dailyPagesGoal}p
+                </span>
+              </div>
+              <div className="h-2 rounded-full bg-[#EFEDE8] dark:bg-[#2A2925] overflow-hidden">
+                <div
+                  className="h-full bg-[#E2B535] transition-all"
+                  style={{ width: `${goalSnap.pagesGoalPct}%` }}
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Last 7 Days Bar Chart */}
+          <div className="rounded-xl border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] p-5 flex flex-col justify-between gap-3">
+            <div className="flex items-center justify-between text-xs text-[#62605A] dark:text-[#9A968C]">
+              <span>Last 7 days</span>
+              <span className="font-mono-tabular">Goal: {goalSnap.dailyMinutesGoal}m</span>
+            </div>
+            <div className="grid grid-cols-7 gap-2 items-end h-20 pt-2">
+              {goalSnap.weekDays.map((day) => {
+                const heightPct = day.readingMs > 0
+                  ? Math.max(12, Math.min(100, Math.round((day.readingMs / maxWeekMs) * 100)))
+                  : day.pagesRead > 0
+                    ? 16
+                    : 4;
+                return (
+                  <div
+                    key={day.dateKey}
+                    className="flex flex-col items-center justify-end gap-1.5 h-full"
+                    title={`${day.dateKey}: ${formatReadingDuration(day.readingMs)} · ${day.pagesRead}p`}
+                  >
+                    <div
+                      className={`w-full rounded-t-sm transition-all ${
+                        day.metGoal
+                          ? 'bg-[#1B5E63] dark:bg-[#5EB5BC]'
+                          : day.readingMs > 0 || day.pagesRead > 0
+                            ? 'bg-[#E2B535]'
+                            : 'bg-[#EFEDE8] dark:bg-[#2A2925]'
+                      }`}
+                      style={{ height: `${heightPct}%` }}
+                    />
+                    <span
+                      className={`text-[10px] font-mono-tabular ${
+                        day.isToday
+                          ? 'font-semibold text-[#1C1B18] dark:text-[#ECEAE4]'
+                          : 'text-[#62605A] dark:text-[#9A968C]'
+                      }`}
+                    >
+                      {day.label.slice(0, 2)}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </section>
 
         {/* Summary KPI Strip (3 single-elevation hairline cards) */}
         <section
@@ -297,6 +526,13 @@ export function StatsView({
           )}
         </section>
       </div>
+
+      <FlashcardsModal
+        open={flashcardsOpen}
+        cards={allCards}
+        onClose={() => setFlashcardsOpen(false)}
+        onOpenPage={(docId, page, annotationId) => onOpenDoc(docId, page, annotationId)}
+      />
     </main>
   );
 }

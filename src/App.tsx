@@ -5,6 +5,7 @@ import type {
   DriveNoteFile,
   DrivePdfFile,
   DriveQuotaInfo,
+  LibrarySubject,
   PageTextEntry,
   PdfDocumentMeta,
   SearchResult,
@@ -46,6 +47,7 @@ import {
   listDriveNoteFiles,
   listDrivePdfs,
   syncDocNotesOnDrive,
+  syncStudyGoalsOnDrive,
   uploadPdfToDrive,
 } from './services/googleDrive';
 import { getQuickPageCount } from './services/pdfEngine';
@@ -59,10 +61,24 @@ import {
 } from './utils/batchImport';
 import { removePageBookmark, togglePageBookmark, updateBookmarkLabel } from './utils/bookmarks';
 import { mergeDrivePdfsIntoLibrary } from './utils/googleDriveUtils';
+import {
+  loadStudyActivity,
+  loadStudyGoals,
+  persistStudyActivity,
+  persistStudyGoals,
+  recordStudyDelta,
+  type StudyActivityMap,
+  type StudyGoalsConfig,
+} from './utils/studyGoals';
+import {
+  buildStudySyncPayload,
+  loadStudyGoalsUpdatedAt,
+  persistStudyGoalsUpdatedAt,
+} from './utils/studySync';
 import { shouldBlockHeavyTransfer } from './utils/syncMerge';
 import { LibraryView } from './components/LibraryView';
+import { NotebookView } from './components/NotebookView';
 import { StatsView } from './components/StatsView';
-import { TutorView, type TutorContextPayload } from './components/TutorView';
 import { ReaderView } from './components/ReaderView';
 import { SearchModal } from './components/SearchModal';
 import { PrintExportModal } from './components/PrintExportModal';
@@ -87,8 +103,9 @@ export default function App() {
   const [storageInfo, setStorageInfo] = useState({ usage: 0, quota: 0 });
 
   const [activeDocId, setActiveDocId] = useState<string | null>(null);
-  const [activeView, setActiveView] = useState<'library' | 'stats' | 'tutor'>('library');
-  const [tutorContext, setTutorContext] = useState<TutorContextPayload | null>(null);
+  const [activeView, setActiveView] = useState<'library' | 'notebook' | 'stats'>('library');
+  const [studyActivity, setStudyActivity] = useState<StudyActivityMap>(loadStudyActivity);
+  const [studyGoals, setStudyGoals] = useState<StudyGoalsConfig>(loadStudyGoals);
   const [activeBlob, setActiveBlob] = useState<Blob | null>(null);
   const [jumpTarget, setJumpTarget] = useState<{ page: number; annotationId?: string | null } | null>(null);
 
@@ -115,6 +132,16 @@ export default function App() {
   const [driveFiles, setDriveFiles] = useState<DrivePdfFile[] | null>(null);
   const [driveNoteFiles, setDriveNoteFiles] = useState<DriveNoteFile[] | null>(null);
   const [driveLoading, setDriveLoading] = useState(false);
+  const [syncedResume, setSyncedResume] = useState<{ docId: string; page: number } | null>(null);
+  const autoSyncDirtyRef = useRef<Set<string>>(new Set());
+  const autoSyncTimerRef = useRef<number | null>(null);
+  const autoSyncInFlightRef = useRef(false);
+  const studySyncTimerRef = useRef<number | null>(null);
+  const syncSingleRef = useRef<((docId: string, surfaceResumePrompt?: boolean) => Promise<void>) | null>(null);
+  const studyActivityRef = useRef(studyActivity);
+  studyActivityRef.current = studyActivity;
+  const studyGoalsRef = useRef(studyGoals);
+  studyGoalsRef.current = studyGoals;
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -288,11 +315,16 @@ export default function App() {
       setActiveBlob(blob);
       setActiveDocId(docId);
       setJumpTarget(page ? { page, annotationId } : null);
+      setSyncedResume(null);
+      if (isOnline && getDriveAccessToken() && syncConfig.autoSyncNotes !== false) {
+        syncSingleRef.current?.(docId, !page).catch(() => {});
+      }
     },
     [
       documents,
       isOnline,
       syncConfig.pausePdfOnCellular,
+      syncConfig.autoSyncNotes,
       connectionType,
       saveData,
       refreshStorage,
@@ -405,6 +437,171 @@ export default function App() {
     [showToast, refreshStorage]
   );
 
+  const handleDriveAuthFailure = useCallback((message?: string) => {
+    clearDriveAccessToken();
+    setDriveConnected(false);
+    setDriveNotice(message || 'Your Google Drive session expired. Please sign in again.');
+  }, []);
+
+  const syncSingleDocNotesQuiet = useCallback(
+    async (docId: string, surfaceResumePrompt = false) => {
+      if (!isOnline || syncConfig.autoSyncNotes === false) return;
+      const accessToken = getDriveAccessToken();
+      if (!accessToken) return;
+      const doc = docsRef.current.find((d) => d.id === docId);
+      if (!doc || doc.isSample) return;
+
+      try {
+        const pdfFolderId = await findOrCreateFolioSyncFolder(accessToken, syncConfig.driveFolderId);
+        const notesFolderId = await findOrCreateNotesFolder(
+          accessToken,
+          pdfFolderId,
+          syncConfig.driveNotesFolderId
+        );
+        const allWithDeleted = await listAllAnnotations(true);
+        const localDocAnns = allWithDeleted.filter((a) => a.docId === doc.id);
+        const res = await syncDocNotesOnDrive({
+          token: accessToken,
+          notesFolderId,
+          doc,
+          localAnnotations: localDocAnns,
+        });
+        await replaceDocAnnotations(doc.id, res.mergedAnnotations);
+        await clearSyncQueueItem(doc.id);
+
+        const updatedDoc: PdfDocumentMeta = {
+          ...doc,
+          bookmarks: res.mergedBookmarks,
+          lastPage: res.lastPage,
+          lastPageUpdatedAt: res.lastPageUpdatedAt,
+          readingTimeMs: res.readingTimeMs,
+          ...(res.completedAt ? { completedAt: res.completedAt } : {}),
+          ...(res.subject ? { subject: res.subject } : {}),
+          driveNotesFileId: res.fileId,
+          notesSyncedAt: res.syncedAt,
+        };
+        await saveDocument(updatedDoc);
+        setDocuments((prev) => prev.map((d) => (d.id === doc.id ? updatedDoc : d)));
+        const freshAnns = await listAllAnnotations(false);
+        setAnnotations(freshAnns);
+        setPendingQueueIds((prev) => prev.filter((id) => id !== doc.id));
+
+        if (surfaceResumePrompt && res.remoteAdvancedPage && res.lastPage > 1) {
+          setSyncedResume({ docId: doc.id, page: res.lastPage });
+        }
+
+        if (pdfFolderId !== syncConfig.driveFolderId || notesFolderId !== syncConfig.driveNotesFolderId) {
+          setSyncConfig((prev) => {
+            const nextCfg: SyncConfig = {
+              ...prev,
+              driveFolderId: pdfFolderId,
+              driveNotesFolderId: notesFolderId,
+              lastSyncedAt: res.syncedAt,
+            };
+            persistSyncConfig(nextCfg);
+            return nextCfg;
+          });
+        }
+      } catch (err) {
+        if (err instanceof DriveAuthError) {
+          handleDriveAuthFailure(err.message);
+        }
+        // Silently keep queued on transient offline/network errors
+      }
+    },
+    [isOnline, syncConfig.autoSyncNotes, syncConfig.driveFolderId, syncConfig.driveNotesFolderId, handleDriveAuthFailure]
+  );
+  syncSingleRef.current = syncSingleDocNotesQuiet;
+
+  const scheduleAutoSync = useCallback(
+    (docId: string) => {
+      if (!driveConnected || !isOnline || syncConfig.autoSyncNotes === false) return;
+      autoSyncDirtyRef.current.add(docId);
+      if (autoSyncTimerRef.current) {
+        window.clearTimeout(autoSyncTimerRef.current);
+      }
+      autoSyncTimerRef.current = window.setTimeout(async () => {
+        if (autoSyncInFlightRef.current) return;
+        const batch = Array.from(autoSyncDirtyRef.current);
+        autoSyncDirtyRef.current.clear();
+        if (batch.length === 0) return;
+        autoSyncInFlightRef.current = true;
+        try {
+          for (const id of batch) {
+            await syncSingleDocNotesQuiet(id, false);
+          }
+        } finally {
+          autoSyncInFlightRef.current = false;
+        }
+      }, 3500);
+    },
+    [driveConnected, isOnline, syncConfig.autoSyncNotes, syncSingleDocNotesQuiet]
+  );
+
+  const syncStudyQuiet = useCallback(
+    async (explicitToken?: string, explicitNotesFolderId?: string): Promise<boolean> => {
+      if (!isOnline) return false;
+      const accessToken = explicitToken || getDriveAccessToken();
+      if (!accessToken) return false;
+      try {
+        let notesFolderId = explicitNotesFolderId || syncConfig.driveNotesFolderId;
+        if (!notesFolderId) {
+          const pdfFolderId = await findOrCreateFolioSyncFolder(accessToken, syncConfig.driveFolderId);
+          notesFolderId = await findOrCreateNotesFolder(accessToken, pdfFolderId, undefined);
+        }
+        const localPayload = buildStudySyncPayload({
+          studyGoals: studyGoalsRef.current,
+          studyGoalsUpdatedAt: loadStudyGoalsUpdatedAt(),
+          studyActivity: studyActivityRef.current,
+        });
+        const res = await syncStudyGoalsOnDrive({
+          token: accessToken,
+          notesFolderId,
+          localPayload,
+        });
+        persistStudyGoals(res.merged.studyGoals);
+        persistStudyGoalsUpdatedAt(res.merged.studyGoalsUpdatedAt);
+        persistStudyActivity(res.merged.studyActivity);
+        setStudyGoals(res.merged.studyGoals);
+        setStudyActivity(res.merged.studyActivity);
+        return res.pushed;
+      } catch (err) {
+        if (err instanceof DriveAuthError) {
+          handleDriveAuthFailure(err.message);
+        }
+        return false;
+      }
+    },
+    [isOnline, syncConfig.driveFolderId, syncConfig.driveNotesFolderId, handleDriveAuthFailure]
+  );
+
+  const scheduleStudyAutoSync = useCallback(() => {
+    if (!driveConnected || !isOnline || syncConfig.autoSyncNotes === false) return;
+    if (studySyncTimerRef.current) window.clearTimeout(studySyncTimerRef.current);
+    studySyncTimerRef.current = window.setTimeout(() => {
+      syncStudyQuiet().catch(() => {});
+    }, 4000);
+  }, [driveConnected, isOnline, syncConfig.autoSyncNotes, syncStudyQuiet]);
+
+  const handleUpdateStudyGoals = useCallback(
+    (next: StudyGoalsConfig) => {
+      const now = Date.now();
+      setStudyGoals(next);
+      persistStudyGoals(next);
+      persistStudyGoalsUpdatedAt(now);
+      scheduleStudyAutoSync();
+      showToast(`Saved daily goal: ${next.dailyMinutesGoal}m · ${next.dailyPagesGoal} pages.`);
+    },
+    [scheduleStudyAutoSync, showToast]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (autoSyncTimerRef.current) window.clearTimeout(autoSyncTimerRef.current);
+      if (studySyncTimerRef.current) window.clearTimeout(studySyncTimerRef.current);
+    };
+  }, []);
+
   // Save/update annotation & enqueue lightweight note sync
   const handleSaveAnnotation = useCallback(
     async (ann: AnnotationRecord) => {
@@ -417,8 +614,9 @@ export default function App() {
         return next;
       });
       setPendingQueueIds((prev) => (prev.includes(ann.docId) ? prev : [...prev, ann.docId]));
+      scheduleAutoSync(ann.docId);
     },
-    []
+    [scheduleAutoSync]
   );
 
   const handleDeleteAnnotation = useCallback(
@@ -434,9 +632,10 @@ export default function App() {
       await saveAnnotation(tombstone, true);
       setAnnotations((prev) => prev.filter((a) => a.id !== id));
       setPendingQueueIds((prev) => (prev.includes(target.docId) ? prev : [...prev, target.docId]));
+      scheduleAutoSync(target.docId);
       showToast('Removed annotation.');
     },
-    [annotations, showToast]
+    [annotations, scheduleAutoSync, showToast]
   );
 
   const handleUndoDelete = useCallback(async () => {
@@ -445,8 +644,9 @@ export default function App() {
     await saveAnnotation(restored, true);
     setAnnotations((prev) => [...prev, restored]);
     setLastDeleted(null);
+    scheduleAutoSync(restored.docId);
     showToast('Restored annotation.');
-  }, [lastDeleted, showToast]);
+  }, [lastDeleted, scheduleAutoSync, showToast]);
 
   const handlePageChange = useCallback(
     async (page: number) => {
@@ -456,16 +656,38 @@ export default function App() {
       const reachedEnd = doc.pageCount > 0 && page >= doc.pageCount;
       const needsCompleted = reachedEnd && !doc.completedAt;
       if (doc.lastPage === page && !needsCompleted) return;
+      const now = Date.now();
       const updated: PdfDocumentMeta = {
         ...doc,
         lastPage: page,
-        ...(needsCompleted ? { completedAt: Date.now() } : {}),
-        updatedAt: Date.now(),
+        lastPageUpdatedAt: now,
+        ...(needsCompleted ? { completedAt: now } : {}),
+        updatedAt: now,
       };
       setDocuments((prev) => prev.map((d) => (d.id === activeDocId ? updated : d)));
       await saveDocument(updated);
+      setStudyActivity((prev) => {
+        const next = recordStudyDelta(prev, { pagesRead: 1 });
+        persistStudyActivity(next);
+        return next;
+      });
+      scheduleAutoSync(activeDocId);
+      scheduleStudyAutoSync();
     },
-    [activeDocId, documents]
+    [activeDocId, documents, scheduleAutoSync, scheduleStudyAutoSync]
+  );
+
+  const handleUpdateDocSubject = useCallback(
+    async (docId: string, subject: LibrarySubject) => {
+      const doc = documents.find((d) => d.id === docId);
+      if (!doc) return;
+      const now = Date.now();
+      const updated: PdfDocumentMeta = { ...doc, subject, updatedAt: now };
+      setDocuments((prev) => prev.map((d) => (d.id === docId ? updated : d)));
+      await saveDocument(updated);
+      scheduleAutoSync(docId);
+    },
+    [documents, scheduleAutoSync]
   );
 
   const handleToggleCompleted = useCallback(
@@ -494,9 +716,10 @@ export default function App() {
       const updated: PdfDocumentMeta = { ...doc, bookmarks, updatedAt: Date.now() };
       setDocuments((prev) => prev.map((d) => (d.id === docId ? updated : d)));
       await saveDocument(updated);
+      scheduleAutoSync(docId);
       showToast(added ? `Bookmarked page ${page}.` : `Removed bookmark on page ${page}.`);
     },
-    [documents, showToast]
+    [documents, scheduleAutoSync, showToast]
   );
 
   const handleUpdateBookmarkLabel = useCallback(
@@ -507,8 +730,9 @@ export default function App() {
       const updated: PdfDocumentMeta = { ...doc, bookmarks, updatedAt: Date.now() };
       setDocuments((prev) => prev.map((d) => (d.id === docId ? updated : d)));
       await saveDocument(updated);
+      scheduleAutoSync(docId);
     },
-    [documents]
+    [documents, scheduleAutoSync]
   );
 
   const handleRemoveBookmark = useCallback(
@@ -519,18 +743,11 @@ export default function App() {
       const updated: PdfDocumentMeta = { ...doc, bookmarks, updatedAt: Date.now() };
       setDocuments((prev) => prev.map((d) => (d.id === docId ? updated : d)));
       await saveDocument(updated);
+      scheduleAutoSync(docId);
       showToast(`Removed bookmark on page ${page}.`);
     },
-    [documents, showToast]
+    [documents, scheduleAutoSync, showToast]
   );
-
-  const handleAskTutorWithText = useCallback((label: string, text: string) => {
-    setTutorContext({ label, text });
-    setActiveDocId(null);
-    setActiveBlob(null);
-    setJumpTarget(null);
-    setActiveView('tutor');
-  }, []);
 
   // Track real active reading time while a document is open and tab is visible
   const docsRef = useRef(documents);
@@ -555,6 +772,11 @@ export default function App() {
       };
       setDocuments((prev) => prev.map((d) => (d.id === activeDocId ? updated : d)));
       saveDocument(updated);
+      setStudyActivity((prev) => {
+        const next = recordStudyDelta(prev, { readingMs: delta });
+        persistStudyActivity(next);
+        return next;
+      });
     };
 
     const interval = window.setInterval(flushElapsed, 15000);
@@ -612,12 +834,6 @@ export default function App() {
     persistSyncConfig(nextConfig);
   }, []);
 
-  const handleDriveAuthFailure = useCallback((message?: string) => {
-    clearDriveAccessToken();
-    setDriveConnected(false);
-    setDriveNotice(message || 'Your Google Drive session expired. Please sign in again.');
-  }, []);
-
   // Lightweight JSON-only sync for ALL notes, highlights & bookmarks in Google Drive `FolioSync PDFs/notes/`
   const handleSyncNotesAll = useCallback(async (): Promise<string> => {
     if (!isOnline) throw new Error('You are currently offline. Notes stay queued until reconnected.');
@@ -652,6 +868,11 @@ export default function App() {
         const updatedDoc: PdfDocumentMeta = {
           ...doc,
           bookmarks: res.mergedBookmarks,
+          lastPage: res.lastPage,
+          lastPageUpdatedAt: res.lastPageUpdatedAt,
+          readingTimeMs: res.readingTimeMs,
+          ...(res.completedAt ? { completedAt: res.completedAt } : {}),
+          ...(res.subject ? { subject: res.subject } : {}),
           driveNotesFileId: res.fileId,
           notesSyncedAt: res.syncedAt,
         };
@@ -659,6 +880,9 @@ export default function App() {
         syncedDocs++;
         if (res.pushed) pushedDocs++;
       }
+
+      const studyPushed = await syncStudyQuiet(accessToken, notesFolderId);
+      if (studyPushed) pushedDocs++;
 
       const [freshDocs, freshAnns, freshQueue, noteFiles] = await Promise.all([
         listDocuments(),
@@ -694,7 +918,7 @@ export default function App() {
       }
       throw err;
     }
-  }, [isOnline, syncConfig.driveFolderId, syncConfig.driveNotesFolderId, documents, handleDriveAuthFailure, showToast]);
+  }, [isOnline, syncConfig.driveFolderId, syncConfig.driveNotesFolderId, documents, handleDriveAuthFailure, showToast, syncStudyQuiet]);
 
   const refreshDriveLibrary = useCallback(
     async (explicitToken?: string) => {
@@ -740,6 +964,9 @@ export default function App() {
         setDriveQuota(quota);
         setDriveFiles(files);
         setDriveNoteFiles(noteFiles);
+        if (syncConfig.autoSyncNotes !== false) {
+          syncStudyQuiet(accessToken, notesFolderId).catch(() => {});
+        }
         setSyncConfig((prev) => {
           const nextCfg: SyncConfig = {
             ...prev,
@@ -763,7 +990,7 @@ export default function App() {
         setDriveLoading(false);
       }
     },
-    [syncConfig.driveFolderId, syncConfig.driveNotesFolderId, handleDriveAuthFailure, showToast]
+    [syncConfig.driveFolderId, syncConfig.driveNotesFolderId, syncConfig.autoSyncNotes, handleDriveAuthFailure, showToast, syncStudyQuiet]
   );
 
   const handleDriveSignIn = useCallback(async () => {
@@ -1110,6 +1337,18 @@ export default function App() {
               type="button"
               onClick={() => {
                 setActiveDocId(null);
+                setActiveView('notebook');
+              }}
+              className={`hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] transition-colors whitespace-nowrap shrink-0 ${
+                activeView === 'notebook' ? 'text-[#1C1B18] dark:text-[#ECEAE4] underline underline-offset-8 decoration-[#1B5E63] dark:decoration-[#5EB5BC]' : ''
+              }`}
+            >
+              Notebook
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveDocId(null);
                 setActiveView('stats');
               }}
               className={`hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] transition-colors whitespace-nowrap shrink-0 ${
@@ -1117,18 +1356,6 @@ export default function App() {
               }`}
             >
               Stats
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setActiveDocId(null);
-                setActiveView('tutor');
-              }}
-              className={`hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] transition-colors whitespace-nowrap shrink-0 ${
-                activeView === 'tutor' ? 'text-[#1C1B18] dark:text-[#ECEAE4] underline underline-offset-8 decoration-[#1B5E63] dark:decoration-[#5EB5BC]' : ''
-              }`}
-            >
-              AI Tutor
             </button>
             <button
               type="button"
@@ -1159,21 +1386,25 @@ export default function App() {
           <div className="flex items-center gap-1 sm:gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => setActiveView((v) => (v === 'tutor' ? 'library' : 'tutor'))}
-              className={`md:hidden text-xs font-medium px-2 py-2 whitespace-nowrap shrink-0 ${
-                activeView === 'tutor'
+              onClick={() => setActiveView((v) => (v === 'notebook' ? 'library' : 'notebook'))}
+              className={`md:hidden text-xs font-medium px-1.5 py-2 whitespace-nowrap shrink-0 ${
+                activeView === 'notebook'
                   ? 'text-[#1B5E63] dark:text-[#5EB5BC]'
                   : 'text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4]'
               }`}
             >
-              Tutor
+              Notes
             </button>
             <button
               type="button"
               onClick={() => setActiveView((v) => (v === 'stats' ? 'library' : 'stats'))}
-              className="md:hidden text-xs font-medium text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] px-2 py-2 whitespace-nowrap shrink-0"
+              className={`md:hidden text-xs font-medium px-1.5 py-2 whitespace-nowrap shrink-0 ${
+                activeView === 'stats'
+                  ? 'text-[#1B5E63] dark:text-[#5EB5BC]'
+                  : 'text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4]'
+              }`}
             >
-              {activeView === 'stats' ? 'Library' : 'Stats'}
+              Stats
             </button>
             <button
               type="button"
@@ -1201,6 +1432,7 @@ export default function App() {
           doc={activeDoc}
           blob={activeBlob}
           annotations={annotations}
+          pageTexts={pageTexts}
           initialPage={jumpTarget?.page}
           initialAnnotationId={jumpTarget?.annotationId}
           onBack={() => {
@@ -1220,21 +1452,26 @@ export default function App() {
           onToggleBookmark={handleToggleBookmark}
           onUpdateBookmarkLabel={handleUpdateBookmarkLabel}
           onRemoveBookmark={handleRemoveBookmark}
-          onAskTutorWithText={handleAskTutorWithText}
+          syncedResumePage={syncedResume && syncedResume.docId === activeDoc.id ? syncedResume.page : null}
+          onDismissSyncedResume={() => setSyncedResume(null)}
         />
-      ) : activeView === 'tutor' ? (
-        <TutorView
-          initialContext={tutorContext}
-          onClearContext={() => setTutorContext(null)}
+      ) : activeView === 'notebook' ? (
+        <NotebookView
+          documents={documents}
+          annotations={annotations}
           onBackToLibrary={() => setActiveView('library')}
+          onOpenPage={(docId, page, annotationId) => openDocument(docId, page, annotationId)}
           onNotify={showToast}
         />
       ) : activeView === 'stats' ? (
         <StatsView
           documents={documents}
           annotations={annotations}
+          studyActivity={studyActivity}
+          studyGoals={studyGoals}
+          onUpdateStudyGoals={handleUpdateStudyGoals}
           onBackToLibrary={() => setActiveView('library')}
-          onOpenDoc={(id) => openDocument(id)}
+          onOpenDoc={(id, page, annotationId) => openDocument(id, page, annotationId)}
           onToggleCompleted={handleToggleCompleted}
         />
       ) : (
@@ -1259,6 +1496,7 @@ export default function App() {
           onOpenSearch={() => setSearchOpen(true)}
           onOpenSync={() => setSyncOpen(true)}
           onPrintDoc={openPrintForDoc}
+          onUpdateDocSubject={handleUpdateDocSubject}
         />
       )}
 

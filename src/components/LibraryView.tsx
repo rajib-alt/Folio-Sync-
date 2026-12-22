@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   CloudOff,
@@ -10,10 +10,21 @@ import {
   Search,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
-import type { AnnotationRecord, PdfDocumentMeta } from '../types';
+import type { AnnotationRecord, LibrarySubject, PdfDocumentMeta } from '../types';
 import type { BatchImportProgress } from '../utils/batchImport';
 import { formatBytes, formatRelativeTime } from '../utils/format';
+import {
+  LIBRARY_SUBJECTS,
+  PRIMARY_LIBRARY_SUBJECTS,
+  SUBJECT_LABEL_MAP,
+  countDocsBySubject,
+  filterAndSortLibraryDocs,
+  inferDocSubject,
+  type LibrarySortKey,
+  type SubjectShelfId,
+} from '../utils/libraryOrg';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface LibraryViewProps {
@@ -37,6 +48,7 @@ interface LibraryViewProps {
   onOpenSearch: () => void;
   onOpenSync: () => void;
   onPrintDoc: (doc: PdfDocumentMeta) => void;
+  onUpdateDocSubject?: (docId: string, subject: LibrarySubject) => void;
 }
 
 export function LibraryView({
@@ -60,10 +72,27 @@ export function LibraryView({
   onOpenSearch,
   onOpenSync,
   onPrintDoc,
+  onUpdateDocSubject,
 }: LibraryViewProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const isImporting = Boolean(importProgress);
+  const [selectedSubject, setSelectedSubject] = useState<SubjectShelfId>('all');
+  const [libraryFilter, setLibraryFilter] = useState('');
+  const [sortBy, setSortBy] = useState<LibrarySortKey>('recent');
+
+  const subjectCounts = useMemo(() => countDocsBySubject(documents), [documents]);
+  const visibleDocuments = useMemo(
+    () =>
+      filterAndSortLibraryDocs({
+        documents,
+        annotations,
+        searchQuery: libraryFilter,
+        subject: selectedSubject,
+        sortBy,
+      }),
+    [documents, annotations, libraryFilter, selectedSubject, sortBy]
+  );
 
   useEffect(() => {
     const input = folderInputRef.current;
@@ -292,6 +321,97 @@ export function LibraryView({
           </div>
         </div>
 
+        {/* Subject Shelves, Library Filter & Sort Bar */}
+        {documents.length > 0 && (
+          <div className="mb-4 space-y-3">
+            <div
+              role="tablist"
+              aria-label="Subject shelves"
+              className="flex items-center gap-4 overflow-x-auto studio-scroll border-b border-[#E5E3DC] dark:border-[#2E2C28]"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={selectedSubject === 'all'}
+                onClick={() => setSelectedSubject('all')}
+                className={`pb-2.5 text-xs font-medium whitespace-nowrap border-b-2 transition-colors tabular-nums ${
+                  selectedSubject === 'all'
+                    ? 'border-[#1B5E63] dark:border-[#5EB5BC] text-[#1C1B18] dark:text-[#ECEAE4]'
+                    : 'border-transparent text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4]'
+                }`}
+              >
+                All ({subjectCounts.all})
+              </button>
+              {LIBRARY_SUBJECTS.filter(
+                (s) =>
+                  PRIMARY_LIBRARY_SUBJECTS.includes(s.id) ||
+                  subjectCounts[s.id] > 0 ||
+                  selectedSubject === s.id
+              ).map((s) => {
+                const active = selectedSubject === s.id;
+                return (
+                  <button
+                    key={s.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setSelectedSubject(s.id)}
+                    className={`pb-2.5 text-xs font-medium whitespace-nowrap border-b-2 transition-colors tabular-nums ${
+                      active
+                        ? 'border-[#1B5E63] dark:border-[#5EB5BC] text-[#1C1B18] dark:text-[#ECEAE4]'
+                        : 'border-transparent text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4]'
+                    }`}
+                  >
+                    {s.label} ({subjectCounts[s.id]})
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="relative flex-1 sm:max-w-xs">
+                <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-[#62605A] dark:text-[#9A968C] pointer-events-none" aria-hidden="true" />
+                <input
+                  type="text"
+                  value={libraryFilter}
+                  onChange={(e) => setLibraryFilter(e.target.value)}
+                  placeholder="Filter books by title…"
+                  aria-label="Filter library books"
+                  className="w-full rounded-lg border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] pl-8 pr-8 py-1.5 text-xs text-[#1C1B18] dark:text-[#ECEAE4] placeholder:text-[#8E8B84] focus:outline-none focus:border-[#1B5E63] dark:focus:border-[#5EB5BC]"
+                />
+                {libraryFilter && (
+                  <button
+                    type="button"
+                    onClick={() => setLibraryFilter('')}
+                    aria-label="Clear book filter"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 text-[#62605A] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4]"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2 text-xs text-[#62605A] dark:text-[#9A968C]">
+                <label htmlFor="library-sort-select" className="shrink-0">
+                  Sort
+                </label>
+                <select
+                  id="library-sort-select"
+                  value={sortBy}
+                  onChange={(e) => setSortBy(e.target.value as LibrarySortKey)}
+                  className="rounded-lg border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] px-2.5 py-1.5 text-xs text-[#1C1B18] dark:text-[#ECEAE4]"
+                >
+                  <option value="recent">Recently opened</option>
+                  <option value="title">Title A–Z</option>
+                  <option value="progress">Reading progress</option>
+                  <option value="most-notes">Most notes</option>
+                  <option value="size">Largest file</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Document Shelf */}
         {documents.length === 0 ? (
           <div className="rounded-xl border border-dashed border-[#D6D3CB] dark:border-[#3A3833] bg-white/60 dark:bg-[#1D1C1A]/60 py-16 px-6 text-center">
@@ -330,11 +450,28 @@ export function LibraryView({
               </button>
             </div>
           </div>
+        ) : visibleDocuments.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-[#D6D3CB] dark:border-[#3A3833] bg-white/60 dark:bg-[#1D1C1A]/60 py-12 px-6 text-center space-y-2">
+            <p className="text-sm font-medium text-[#1C1B18] dark:text-[#ECEAE4]">
+              No matching books on this shelf
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedSubject('all');
+                setLibraryFilter('');
+              }}
+              className="text-xs font-medium text-[#1B5E63] dark:text-[#5EB5BC] hover:underline"
+            >
+              Show all {documents.length} books
+            </button>
+          </div>
         ) : (
           <div className="divide-y divide-[#E5E3DC] dark:divide-[#2E2C28] border-y border-[#E5E3DC] dark:border-[#2E2C28]">
-            {documents.map((doc) => {
+            {visibleDocuments.map((doc) => {
               const notes = noteCountByDoc.get(doc.id) || 0;
               const marks = highlightCountByDoc.get(doc.id) || 0;
+              const docSubject = inferDocSubject(doc);
               const indexPct =
                 doc.pageCount > 0 ? Math.min(100, Math.round((doc.indexedPages / doc.pageCount) * 100)) : 0;
 
@@ -414,7 +551,26 @@ export function LibraryView({
                     </div>
                   </button>
 
-                  <div className="flex items-center gap-2 shrink-0 sm:pl-4">
+                  <div className="flex items-center gap-2 shrink-0 sm:pl-4 flex-wrap">
+                    {onUpdateDocSubject ? (
+                      <select
+                        value={docSubject}
+                        onChange={(e) => onUpdateDocSubject(doc.id, e.target.value as LibrarySubject)}
+                        aria-label={`Subject shelf for ${doc.title}`}
+                        title="Change subject shelf"
+                        className="rounded-md border border-[#E5E3DC] dark:border-[#2E2C28] bg-[#F8F7F4] dark:bg-[#161513] px-2 py-1.5 text-[11px] text-[#62605A] dark:text-[#9A968C] hover:border-[#1B5E63] dark:hover:border-[#5EB5BC] min-h-[34px]"
+                      >
+                        {LIBRARY_SUBJECTS.map((s) => (
+                          <option key={s.id} value={s.id}>
+                            {s.label}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <span className="text-[11px] text-[#62605A] dark:text-[#9A968C]">
+                        {SUBJECT_LABEL_MAP[docSubject]}
+                      </span>
+                    )}
                     <button
                       type="button"
                       disabled={Boolean(transferStatus)}

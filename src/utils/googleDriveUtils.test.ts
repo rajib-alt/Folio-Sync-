@@ -18,6 +18,7 @@ import {
   mapRawDriveNoteFile,
   mergeBookmarkSets,
   mergeDrivePdfsIntoLibrary,
+  mergeReadingProgress,
   parseDriveNoteSidecar,
   parseDriveQuota,
   parseResumableRangeEnd,
@@ -319,3 +320,53 @@ test('mergeDrivePdfsIntoLibrary adds moved PDFs and links matching local books n
   assert.equal(added?.driveFileId, 'drv_new');
   assert.equal(added?.sizeBytes, 42000000);
 });
+
+test('mergeReadingProgress picks newest lastPage, max readingTimeMs, and round-trips sidecar metadata', () => {
+  const doc: PdfDocumentMeta = {
+    id: 'doc_sync_1',
+    title: 'Magic Math',
+    fileName: 'Magic_Math.pdf',
+    sizeBytes: 1000,
+    pageCount: 265,
+    lastPage: 14,
+    lastPageUpdatedAt: 2000,
+    readingTimeMs: 60000,
+    subject: 'math',
+    lastOpenedAt: 2000,
+    createdAt: 1000,
+    updatedAt: 2000,
+    hasLocalFile: true,
+    indexedPages: 0,
+  };
+  const sidecar = buildDriveNoteSidecar({ doc, annotations: [], bookmarks: [], updatedAt: 2000 });
+  const parsed = parseDriveNoteSidecar(JSON.parse(JSON.stringify(sidecar)));
+  assert.equal(parsed?.lastPage, 14);
+  assert.equal(parsed?.lastPageUpdatedAt, 2000);
+  assert.equal(parsed?.readingTimeMs, 60000);
+  assert.equal(parsed?.subject, 'math');
+
+  // Remote phone read further ahead later
+  const merged = mergeReadingProgress(doc, {
+    lastPage: 48,
+    lastPageUpdatedAt: 5000,
+    updatedAt: 5000,
+    readingTimeMs: 45000, // older lower reading time should NOT regress local 60000
+    completedAt: 5000,
+    subject: 'math',
+  });
+  assert.equal(merged.lastPage, 48);
+  assert.equal(merged.lastPageUpdatedAt, 5000);
+  assert.equal(merged.readingTimeMs, 60000);
+  assert.equal(merged.completedAt, 5000);
+  assert.equal(merged.remoteAdvancedPage, true);
+
+  // Stale remote page should NOT overwrite newer local page
+  const keepLocal = mergeReadingProgress(
+    { ...doc, lastPage: 80, lastPageUpdatedAt: 9000 },
+    { lastPage: 20, lastPageUpdatedAt: 4000, updatedAt: 4000, readingTimeMs: 90000 }
+  );
+  assert.equal(keepLocal.lastPage, 80);
+  assert.equal(keepLocal.readingTimeMs, 90000);
+  assert.equal(keepLocal.remoteAdvancedPage, false);
+});
+

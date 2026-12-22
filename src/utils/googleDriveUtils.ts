@@ -5,6 +5,7 @@ import type {
   DriveNoteSidecar,
   DrivePdfFile,
   DriveQuotaInfo,
+  LibrarySubject,
   PdfDocumentMeta,
   SyncConfig,
 } from '../types';
@@ -222,16 +223,31 @@ export function buildDriveNoteSidecar(params: {
   bookmarks: BookmarkEntry[];
   updatedAt?: number;
 }): DriveNoteSidecar {
+  const updatedAt = params.updatedAt ?? Date.now();
   return {
     schemaVersion: 1,
     docId: params.doc.id,
     title: params.doc.title,
     fileName: params.doc.fileName,
-    updatedAt: params.updatedAt ?? Date.now(),
+    updatedAt,
     bookmarks: [...params.bookmarks].sort((a, b) => a.page - b.page),
     annotations: params.annotations,
+    lastPage: params.doc.lastPage,
+    lastPageUpdatedAt: params.doc.lastPageUpdatedAt ?? params.doc.updatedAt ?? 0,
+    readingTimeMs: params.doc.readingTimeMs ?? 0,
+    ...(params.doc.completedAt ? { completedAt: params.doc.completedAt } : {}),
+    ...(params.doc.subject ? { subject: params.doc.subject } : {}),
   };
 }
+
+const VALID_LIBRARY_SUBJECTS = new Set<string>([
+  'math',
+  'gk',
+  'bangla',
+  'english',
+  'question-bank',
+  'other',
+]);
 
 export function parseDriveNoteSidecar(raw: unknown): DriveNoteSidecar | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -241,6 +257,29 @@ export function parseDriveNoteSidecar(raw: unknown): DriveNoteSidecar | null {
     ? (obj.annotations as AnnotationRecord[])
     : [];
   const bookmarks = Array.isArray(obj.bookmarks) ? (obj.bookmarks as BookmarkEntry[]) : [];
+  const lastPage =
+    typeof obj.lastPage === 'number' && Number.isFinite(obj.lastPage) && obj.lastPage >= 1
+      ? Math.floor(obj.lastPage)
+      : undefined;
+  const lastPageUpdatedAt =
+    typeof obj.lastPageUpdatedAt === 'number' && Number.isFinite(obj.lastPageUpdatedAt)
+      ? obj.lastPageUpdatedAt
+      : undefined;
+  const readingTimeMs =
+    typeof obj.readingTimeMs === 'number' && Number.isFinite(obj.readingTimeMs) && obj.readingTimeMs >= 0
+      ? Math.floor(obj.readingTimeMs)
+      : undefined;
+  const completedAt =
+    typeof obj.completedAt === 'number' && Number.isFinite(obj.completedAt) && obj.completedAt > 0
+      ? obj.completedAt
+      : undefined;
+  const normalizedSubject =
+    obj.subject === 'job-solution' ? 'question-bank' : obj.subject;
+  const subject =
+    typeof normalizedSubject === 'string' && VALID_LIBRARY_SUBJECTS.has(normalizedSubject)
+      ? (normalizedSubject as LibrarySubject)
+      : undefined;
+
   return {
     schemaVersion: 1,
     docId: obj.docId,
@@ -249,6 +288,87 @@ export function parseDriveNoteSidecar(raw: unknown): DriveNoteSidecar | null {
     updatedAt: typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) ? obj.updatedAt : 0,
     bookmarks,
     annotations,
+    ...(lastPage !== undefined ? { lastPage } : {}),
+    ...(lastPageUpdatedAt !== undefined ? { lastPageUpdatedAt } : {}),
+    ...(readingTimeMs !== undefined ? { readingTimeMs } : {}),
+    ...(completedAt !== undefined ? { completedAt } : {}),
+    ...(subject !== undefined ? { subject } : {}),
+  };
+}
+
+export interface MergedReadingProgress {
+  lastPage: number;
+  lastPageUpdatedAt: number;
+  readingTimeMs: number;
+  completedAt?: number;
+  subject?: LibrarySubject;
+  remoteAdvancedPage: boolean;
+}
+
+/**
+ * Conflict-safe merge of reading progress across desktop and Android.
+ * Freshest timestamp wins for lastPage; max wins for readingTimeMs so time never regresses.
+ */
+export function mergeReadingProgress(
+  local: Pick<
+    PdfDocumentMeta,
+    'lastPage' | 'lastPageUpdatedAt' | 'updatedAt' | 'readingTimeMs' | 'completedAt' | 'subject' | 'pageCount'
+  >,
+  remote: Pick<
+    DriveNoteSidecar,
+    'lastPage' | 'lastPageUpdatedAt' | 'updatedAt' | 'readingTimeMs' | 'completedAt' | 'subject'
+  > | null
+): MergedReadingProgress {
+  const localPage = Math.max(1, Math.floor(local.lastPage || 1));
+  const localPageTs = local.lastPageUpdatedAt ?? (localPage > 1 ? local.updatedAt || 0 : 0);
+  const localTime = Math.max(0, Math.floor(local.readingTimeMs || 0));
+
+  if (!remote) {
+    return {
+      lastPage: localPage,
+      lastPageUpdatedAt: localPageTs,
+      readingTimeMs: localTime,
+      ...(local.completedAt ? { completedAt: local.completedAt } : {}),
+      ...(local.subject ? { subject: local.subject } : {}),
+      remoteAdvancedPage: false,
+    };
+  }
+
+  const remoteRawPage =
+    typeof remote.lastPage === 'number' && Number.isFinite(remote.lastPage) && remote.lastPage >= 1
+      ? Math.floor(remote.lastPage)
+      : localPage;
+  const remotePage =
+    local.pageCount > 0 ? Math.min(local.pageCount, remoteRawPage) : remoteRawPage;
+  const remotePageTs = remote.lastPageUpdatedAt ?? (remoteRawPage > 1 ? remote.updatedAt || 0 : 0);
+
+  const useRemotePage = remotePageTs > localPageTs && remotePage !== localPage;
+  const chosenPage = useRemotePage ? remotePage : localPage;
+  const chosenPageTs = Math.max(localPageTs, remotePageTs);
+
+  const remoteTime = Math.max(0, Math.floor(remote.readingTimeMs || 0));
+  const mergedTime = Math.max(localTime, remoteTime);
+
+  const completedAt = local.completedAt && remote.completedAt
+    ? Math.min(local.completedAt, remote.completedAt)
+    : local.completedAt || remote.completedAt;
+
+  const subject =
+    local.subject && !remote.subject
+      ? local.subject
+      : !local.subject && remote.subject
+        ? remote.subject
+        : remote.updatedAt > (local.updatedAt || 0) && remote.subject
+          ? remote.subject
+          : local.subject;
+
+  return {
+    lastPage: chosenPage,
+    lastPageUpdatedAt: chosenPageTs,
+    readingTimeMs: mergedTime,
+    ...(completedAt ? { completedAt } : {}),
+    ...(subject ? { subject } : {}),
+    remoteAdvancedPage: useRemotePage,
   };
 }
 

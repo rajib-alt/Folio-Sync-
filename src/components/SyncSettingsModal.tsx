@@ -355,7 +355,7 @@ export function SyncSettingsModal({
                 </div>
                 <div className="font-mono text-xs text-[#4A4843] dark:text-[#C7C3BA] leading-relaxed pl-6">
                   <div>{DRIVE_FOLDER_NAME}/ <span className="font-sans text-[11px] text-[#62605A] dark:text-[#9A968C]">— your PDF books</span></div>
-                  <div className="pl-4">└── {DRIVE_NOTES_FOLDER_NAME}/ <span className="font-sans text-[11px] text-[#62605A] dark:text-[#9A968C]">— notes, highlights & bookmarks JSON</span></div>
+                  <div className="pl-4">└── {DRIVE_NOTES_FOLDER_NAME}/ <span className="font-sans text-[11px] text-[#62605A] dark:text-[#9A968C]">— notes, highlights &amp; study goals JSON</span></div>
                 </div>
               </div>
 
@@ -365,6 +365,21 @@ export function SyncSettingsModal({
                   <ShieldCheck className="w-4 h-4 text-[#1B5E63] dark:text-[#5EB5BC]" aria-hidden="true" />
                   Mobile data protection
                 </div>
+                <label className="flex items-start gap-2.5 text-sm text-[#4A4843] dark:text-[#C7C3BA]">
+                  <input
+                    type="checkbox"
+                    checked={draftConfig.autoSyncNotes !== false}
+                    onChange={(e) => {
+                      const next = { ...draftConfig, autoSyncNotes: e.target.checked };
+                      setDraftConfig(next);
+                      onSaveConfig(next);
+                    }}
+                    className="mt-1 accent-[#1B5E63]"
+                  />
+                  <span>
+                    Auto-sync notes, last page read, and study goals in the background while connected.
+                  </span>
+                </label>
                 <label className="flex items-start gap-2.5 text-sm text-[#4A4843] dark:text-[#C7C3BA]">
                   <input
                     type="checkbox"

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type * as pdfjsLib from 'pdfjs-dist';
 import type { AnnotationColor, AnnotationRecord, ToolMode } from '../types';
 import { renderPdfPage } from '../services/pdfEngine';
+import { READER_FILTER_PRESETS, type ReaderFilterMode } from '../utils/readerComfort';
 import { AnnotationLayer } from './AnnotationLayer';
 
 interface PdfPageCanvasProps {
@@ -20,6 +21,7 @@ interface PdfPageCanvasProps {
   onSelectAnnotation: (ann: AnnotationRecord) => void;
   onVisible?: (pageNumber: number) => void;
   forceRender?: boolean;
+  filterMode?: ReaderFilterMode;
 }
 
 /**
@@ -43,6 +45,7 @@ export function PdfPageCanvas({
   onSelectAnnotation,
   onVisible,
   forceRender = false,
+  filterMode = 'normal',
 }: PdfPageCanvasProps) {
   const wrapperRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -139,17 +142,21 @@ export function PdfPageCanvas({
     };
   }, [inView, forceRender, pdfDoc, pageNumber, scale, retryToken]);
 
+  const filterPreset = READER_FILTER_PRESETS[filterMode] || READER_FILTER_PRESETS.normal;
+
   return (
     <div
       ref={wrapperRef}
       data-page-number={pageNumber}
-      className="relative mx-auto bg-white shadow-[0_1px_4px_rgba(28,27,24,0.08)] border border-[#E5E3DC] dark:border-[#2E2C28] rounded-[3px] overflow-hidden"
+      data-filter-mode={filterMode}
+      className={`relative mx-auto ${filterPreset.paperBgClass} shadow-[0_1px_4px_rgba(28,27,24,0.08)] border border-[#E5E3DC] dark:border-[#2E2C28] rounded-[3px] overflow-hidden`}
       style={{ width: activeWidth, height: activeHeight }}
     >
       <canvas
         ref={canvasRef}
         data-testid={`pdf-canvas-p${pageNumber}`}
         className="block w-full h-full bg-white"
+        style={filterPreset.cssFilter !== 'none' ? { filter: filterPreset.cssFilter } : undefined}
       />
       {!rendered && !renderError && (
         <div className="absolute inset-0 flex items-center justify-center bg-[#FAF9F6] text-xs font-mono-tabular text-[#62605A]">

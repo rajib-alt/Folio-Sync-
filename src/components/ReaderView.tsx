@@ -5,10 +5,14 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  Columns2,
   Copy,
   Download,
   Eraser,
+  Eye,
+  EyeOff,
   Highlighter,
+  LayoutGrid,
   Loader2,
   MousePointer2,
   MoveHorizontal,
@@ -17,7 +21,6 @@ import {
   Printer,
   ScanText,
   Search,
-  Sparkles,
   StickyNote,
   Trash2,
   Undo2,
@@ -39,9 +42,32 @@ import {
   openPdfFromBlob,
   type OpenedPdfHandle,
 } from '../services/pdfEngine';
-import { runPageOcr, type OcrProgress } from '../services/ocr';
+import { disposeOcrWorker, runPageOcr, type OcrProgress } from '../services/ocr';
 import { isPageBookmarked, sortBookmarks } from '../utils/bookmarks';
 import { formatBytes, formatRelativeTime, generateId } from '../utils/format';
+import {
+  READER_FILTER_ORDER,
+  READER_FILTER_PRESETS,
+  computeDoubleTapScale,
+  computePinchZoomScale,
+  computeReadingProgress,
+  getReaderFilterCss,
+  isValidReaderFilter,
+  type ReaderFilterMode,
+} from '../utils/readerComfort';
+import {
+  resolveReaderArrowAction,
+  type ArrowPressState,
+} from '../utils/readerKeyboard';
+import { inferDocSubject } from '../utils/libraryOrg';
+import {
+  hideAnswerTab,
+  loadAnswerTabState,
+  revealAnswerTab,
+  saveAnswerTabState,
+  updateAnswerPage,
+  type AnswerTabState,
+} from '../utils/mathAnswerState';
 import {
   MAX_ZOOM,
   MIN_ZOOM,
@@ -50,11 +76,13 @@ import {
   stepZoom,
 } from '../utils/zoom';
 import { PdfPageCanvas } from './PdfPageCanvas';
+import { ThumbnailStrip } from './ThumbnailStrip';
 
 interface ReaderViewProps {
   doc: PdfDocumentMeta;
   blob: Blob | null;
   annotations: AnnotationRecord[];
+  pageTexts: PageTextEntry[];
   initialPage?: number;
   initialAnnotationId?: string | null;
   onBack: () => void;
@@ -70,7 +98,8 @@ interface ReaderViewProps {
   onToggleBookmark: (docId: string, page: number) => void;
   onUpdateBookmarkLabel: (docId: string, page: number, label: string) => void;
   onRemoveBookmark: (docId: string, page: number) => void;
-  onAskTutorWithText: (label: string, text: string) => void;
+  syncedResumePage?: number | null;
+  onDismissSyncedResume?: () => void;
 }
 
 const TOOL_ITEMS: Array<{ id: ToolMode; label: string; icon: typeof MousePointer2 }> = [
@@ -87,6 +116,7 @@ export function ReaderView({
   doc,
   blob,
   annotations,
+  pageTexts,
   initialPage,
   initialAnnotationId,
   onBack,
@@ -102,9 +132,12 @@ export function ReaderView({
   onToggleBookmark,
   onUpdateBookmarkLabel,
   onRemoveBookmark,
-  onAskTutorWithText,
+  syncedResumePage,
+  onDismissSyncedResume,
 }: ReaderViewProps) {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const answerScrollRef = useRef<HTMLDivElement>(null);
+  const activePaneRef = useRef<'questions' | 'answers'>('questions');
   const ocrAbortRef = useRef<AbortController | null>(null);
   const [pdfHandle, setPdfHandle] = useState<OpenedPdfHandle | null>(null);
   const [baseSize, setBaseSize] = useState<{ w: number; h: number }>({ w: 595, h: 842 });
@@ -151,16 +184,62 @@ export function ReaderView({
   const [turnDirection, setTurnDirection] = useState<'next' | 'prev'>('next');
   const [turnNonce, setTurnNonce] = useState(0);
   const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
+  const lastArrowPressRef = useRef<ArrowPressState>({ key: null, at: 0 });
+  const pinchRef = useRef<{ startDist: number; startScale: number; currentScale: number } | null>(null);
+  const lastTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
+  const [pinchPreviewRatio, setPinchPreviewRatio] = useState<number>(1);
+
+  // Scanned PDF comfort filters (persisted locally) & thumbnail strip
+  const [filterMode, setFilterMode] = useState<ReaderFilterMode>(() => {
+    try {
+      const saved = localStorage.getItem('foliosync.readerFilter.v1');
+      if (isValidReaderFilter(saved)) return saved;
+    } catch {
+      // ignore
+    }
+    return 'normal';
+  });
+  const [filterMenuOpen, setFilterMenuOpen] = useState(false);
+  const [thumbnailsOpen, setThumbnailsOpen] = useState(false);
+  const [resumeBannerDismissed, setResumeBannerDismissed] = useState(false);
+
+  // Math / dual-page Question & Answer tabs (Answer page persists per book across hide/reveal & reload)
+  const isMathBook = useMemo(() => inferDocSubject(doc) === 'math', [doc]);
+  const [answerState, setAnswerState] = useState<AnswerTabState>(() =>
+    loadAnswerTabState(doc.id, doc.pageCount || 1)
+  );
+  const [answerPageInput, setAnswerPageInput] = useState<string>(() =>
+    String(loadAnswerTabState(doc.id, doc.pageCount || 1).answerPage)
+  );
+  const [answerScale, setAnswerScale] = useState<number>(() =>
+    typeof window !== 'undefined' && window.innerWidth < 640 ? 0.62 : 0.88
+  );
+  const [mobileQaTab, setMobileQaTab] = useState<'questions' | 'answers'>('questions');
+  const noopAnnotation = useCallback(() => {}, []);
 
   // OCR panel state
   const [ocrOpen, setOcrOpen] = useState(false);
   const [ocrLang, setOcrLang] = useState<OcrLanguage>('eng+ben');
+  const [ocrEnhanceScan, setOcrEnhanceScan] = useState(true);
   const [ocrRunning, setOcrRunning] = useState(false);
   const [ocrProgress, setOcrProgress] = useState<OcrProgress | null>(null);
   const [ocrResultText, setOcrResultText] = useState('');
   const [ocrConfidence, setOcrConfidence] = useState<number | null>(null);
+  const [ocrElapsedMs, setOcrElapsedMs] = useState<number | null>(null);
   const [ocrError, setOcrError] = useState<string | null>(null);
   const [ocrCopied, setOcrCopied] = useState(false);
+  const [autoOcrWhileReading, setAutoOcrWhileReading] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('foliosync.autoOcr.v1');
+      if (saved === '0') return false;
+    } catch {
+      // ignore
+    }
+    return true;
+  });
+  const [quietOcrPage, setQuietOcrPage] = useState<number | null>(null);
+  const autoOcrAbortRef = useRef<AbortController | null>(null);
+  const autoOcrAttemptedRef = useRef<Set<string>>(new Set());
 
   const sortedBookmarks = useMemo(() => sortBookmarks(doc.bookmarks || []), [doc.bookmarks]);
   const currentBookmarked = useMemo(
@@ -185,10 +264,64 @@ export function ReaderView({
   useEffect(() => {
     return () => {
       ocrAbortRef.current?.abort();
+      autoOcrAbortRef.current?.abort();
+      disposeOcrWorker().catch(() => {});
     };
   }, []);
 
-  // Persist reader view mode & transition preference
+  // Load persisted Answer tab page whenever switching books
+  useEffect(() => {
+    const loaded = loadAnswerTabState(doc.id, doc.pageCount || 1);
+    setAnswerState(loaded);
+    setAnswerPageInput(String(loaded.answerPage));
+    setMobileQaTab('questions');
+    activePaneRef.current = 'questions';
+  }, [doc.id, doc.pageCount]);
+
+  // Clamp saved Answer page once actual PDF pageCount is known without losing valid page
+  useEffect(() => {
+    if (!pdfHandle) return;
+    setAnswerState((prev) => {
+      const clamped = Math.max(1, Math.min(pdfHandle.pageCount, prev.answerPage));
+      if (clamped === prev.answerPage) return prev;
+      const next = { ...prev, answerPage: clamped };
+      saveAnswerTabState(doc.id, next);
+      setAnswerPageInput(String(clamped));
+      return next;
+    });
+  }, [pdfHandle, doc.id]);
+
+  // Auto-fit Answer pane width on narrow or split-pane screens
+  useEffect(() => {
+    if (!answerState.answerVisible || !pdfHandle) return;
+    const el = answerScrollRef.current;
+    if (!el) return;
+    const fitAnswer = () => {
+      const horizPad = window.innerWidth < 640 ? 24 : 40;
+      const availW = el.clientWidth - horizPad;
+      if (availW <= 120) return;
+      const fitted = computeFitToWidthScale({
+        containerWidth: el.clientWidth,
+        pageWidth: baseSize.w,
+        horizontalPadding: horizPad,
+      });
+      setAnswerScale((prev) => (prev * baseSize.w > availW + 8 || Math.abs(prev - 0.88) < 0.01 ? fitted : prev));
+    };
+    fitAnswer();
+    const ro = new ResizeObserver(fitAnswer);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [answerState.answerVisible, pdfHandle, baseSize.w, mobileQaTab]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('foliosync.autoOcr.v1', autoOcrWhileReading ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  }, [autoOcrWhileReading]);
+
+  // Persist reader view mode, transition & filter preference
   useEffect(() => {
     try {
       localStorage.setItem('foliosync.readerLayout.v1', viewMode);
@@ -204,6 +337,14 @@ export function ReaderView({
       // ignore
     }
   }, [transitionStyle]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('foliosync.readerFilter.v1', filterMode);
+    } catch {
+      // ignore
+    }
+  }, [filterMode]);
 
   // Sync editable zoom input display whenever scale changes
   useEffect(() => {
@@ -249,7 +390,7 @@ export function ReaderView({
     }
   }, [zoomInput, scale]);
 
-  // Keyboard shortcuts: B toggles bookmark; Left/Right & PageUp/PageDown turn pages; Ctrl/Cmd + +/-/0 zoom
+  // Keyboard shortcuts: B bookmark; Arrows pan (double-press ←/→ turns page when zoomed in horizontally); PageUp/Down turn pages; Ctrl/Cmd + +/-/0 zoom
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -279,31 +420,73 @@ export function ReaderView({
       if (e.key.toLowerCase() === 'b') {
         e.preventDefault();
         onToggleBookmark(doc.id, currentPage);
-      } else if (e.key === 'ArrowRight' || e.key === 'PageDown') {
-        if (viewMode === 'page') {
+        return;
+      }
+
+      if (
+        e.key === 'ArrowLeft' ||
+        e.key === 'ArrowRight' ||
+        e.key === 'ArrowUp' ||
+        e.key === 'ArrowDown' ||
+        e.key === 'PageUp' ||
+        e.key === 'PageDown'
+      ) {
+        const targetingAnswers =
+          answerState.answerVisible &&
+          (activePaneRef.current === 'answers' ||
+            (typeof window !== 'undefined' && window.innerWidth < 1024 && mobileQaTab === 'answers'));
+        const el = targetingAnswers ? answerScrollRef.current : scrollContainerRef.current;
+        const canScrollX = el ? el.scrollWidth > el.clientWidth + 2 : false;
+        const canScrollY = el ? el.scrollHeight > el.clientHeight + 2 : false;
+
+        const decision = resolveReaderArrowAction({
+          key: e.key,
+          viewMode: targetingAnswers ? 'page' : viewMode,
+          repeat: e.repeat,
+          shiftKey: e.shiftKey,
+          now: Date.now(),
+          canScrollX,
+          canScrollY,
+          lastArrowPress: lastArrowPressRef.current,
+        });
+        lastArrowPressRef.current = decision.nextLastArrowPress;
+
+        if (decision.action === 'scroll' && el) {
+          e.preventDefault();
+          el.scrollBy({ left: decision.dx, top: decision.dy, behavior: 'auto' });
+          return;
+        }
+
+        if (decision.action === 'turn-page') {
           e.preventDefault();
           const total = pdfHandle?.pageCount || doc.pageCount;
-          if (currentPage < total) {
+          if (targetingAnswers) {
+            setAnswerState((prev) => {
+              const delta = decision.direction === 'next' ? 1 : -1;
+              const next = updateAnswerPage(prev, prev.answerPage + delta, total);
+              if (next.answerPage !== prev.answerPage) {
+                saveAnswerTabState(doc.id, next);
+                setAnswerPageInput(String(next.answerPage));
+                el?.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+              }
+              return next;
+            });
+          } else if (decision.direction === 'next' && currentPage < total) {
             setTurnDirection('next');
             setTurnNonce((n) => n + 1);
             const next = currentPage + 1;
             setCurrentPage(next);
             setPageInput(String(next));
             onPageChange(next);
-            scrollContainerRef.current?.scrollTo({ top: 0, behavior: 'auto' });
-          }
-        }
-      } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
-        if (viewMode === 'page') {
-          e.preventDefault();
-          if (currentPage > 1) {
+            el?.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+          } else if (decision.direction === 'prev' && currentPage > 1) {
             setTurnDirection('prev');
             setTurnNonce((n) => n + 1);
             const prev = currentPage - 1;
             setCurrentPage(prev);
             setPageInput(String(prev));
             onPageChange(prev);
-            scrollContainerRef.current?.scrollTo({ top: 0, behavior: 'auto' });
+            el?.scrollTo({ top: 0, left: 0, behavior: 'auto' });
           }
         }
       }
@@ -316,6 +499,8 @@ export function ReaderView({
     pdfHandle,
     currentPage,
     viewMode,
+    answerState.answerVisible,
+    mobileQaTab,
     onToggleBookmark,
     onPageChange,
     handleZoomIn,
@@ -417,6 +602,65 @@ export function ReaderView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pdfHandle, doc.id]);
 
+  // Quiet background auto-OCR for the current page when reading scanned PDFs
+  useEffect(() => {
+    if (!autoOcrWhileReading || !pdfHandle || ocrRunning || ocrOpen) return;
+    const key = `${doc.id}::${currentPage}`;
+    if (autoOcrAttemptedRef.current.has(key)) return;
+    const existingText = pageTexts.find((p) => p.docId === doc.id && p.page === currentPage);
+    if (existingText && existingText.text.trim().length >= 25) {
+      autoOcrAttemptedRef.current.add(key);
+      return;
+    }
+
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      if (cancelled || ocrRunning) return;
+      autoOcrAttemptedRef.current.add(key);
+      const ctrl = new AbortController();
+      autoOcrAbortRef.current = ctrl;
+      setQuietOcrPage(currentPage);
+      try {
+        const result = await runPageOcr({
+          pdfDoc: pdfHandle.doc,
+          pageNumber: currentPage,
+          language: ocrLang,
+          enhanceScan: ocrEnhanceScan,
+          signal: ctrl.signal,
+        });
+        if (!cancelled && result.text.trim().length > 0) {
+          onPageTextsBatch(
+            doc.id,
+            [{ docId: doc.id, page: currentPage, text: result.text, updatedAt: Date.now() }],
+            currentPage
+          );
+        }
+      } catch {
+        // Silent failure: manual OCR panel remains available anytime
+      } finally {
+        if (autoOcrAbortRef.current === ctrl) autoOcrAbortRef.current = null;
+        if (!cancelled) setQuietOcrPage((p) => (p === currentPage ? null : p));
+      }
+    }, 1800);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      autoOcrAbortRef.current?.abort();
+    };
+  }, [
+    autoOcrWhileReading,
+    pdfHandle,
+    doc.id,
+    currentPage,
+    ocrRunning,
+    ocrOpen,
+    ocrLang,
+    ocrEnhanceScan,
+    pageTexts,
+    onPageTextsBatch,
+  ]);
+
   // Jump helper with directional animation tracking
   const jumpToPage = useCallback(
     (pageNum: number) => {
@@ -440,6 +684,49 @@ export function ReaderView({
     },
     [pdfHandle, doc.pageCount, viewMode, onPageChange]
   );
+
+  const jumpToAnswerPage = useCallback(
+    (pageNum: number) => {
+      const total = pdfHandle?.pageCount || doc.pageCount || 1;
+      setAnswerState((prev) => {
+        const next = updateAnswerPage(prev, pageNum, total);
+        saveAnswerTabState(doc.id, next);
+        setAnswerPageInput(String(next.answerPage));
+        return next;
+      });
+      answerScrollRef.current?.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+    },
+    [pdfHandle, doc.pageCount, doc.id]
+  );
+
+  const handleToggleAnswerTab = useCallback(() => {
+    const total = pdfHandle?.pageCount || doc.pageCount || 1;
+    setAnswerState((prev) => {
+      const next = prev.answerVisible ? hideAnswerTab(prev) : revealAnswerTab(prev, total);
+      saveAnswerTabState(doc.id, next);
+      setAnswerPageInput(String(next.answerPage));
+      if (next.answerVisible) {
+        setMobileQaTab('answers');
+        activePaneRef.current = 'answers';
+        setSidebarOpen(false);
+      } else {
+        setMobileQaTab('questions');
+        activePaneRef.current = 'questions';
+      }
+      return next;
+    });
+  }, [pdfHandle, doc.pageCount, doc.id]);
+
+  const handleHideAnswerTab = useCallback(() => {
+    setAnswerState((prev) => {
+      const next = hideAnswerTab(prev);
+      saveAnswerTabState(doc.id, next);
+      setAnswerPageInput(String(next.answerPage));
+      return next;
+    });
+    setMobileQaTab('questions');
+    activePaneRef.current = 'questions';
+  }, [doc.id]);
 
   // Sync external initialPage jumps (e.g. from search results)
   useEffect(() => {
@@ -483,18 +770,21 @@ export function ReaderView({
     setOcrRunning(true);
     setOcrError(null);
     setOcrConfidence(null);
-    setOcrProgress({ status: 'Preparing page image…', progress: 5 });
+    setOcrElapsedMs(null);
+    setOcrProgress({ status: 'Preparing high-clarity page image…', progress: 5 });
 
     try {
       const result = await runPageOcr({
         pdfDoc: pdfHandle.doc,
         pageNumber: currentPage,
         language: ocrLang,
+        enhanceScan: ocrEnhanceScan,
         signal: ctrl.signal,
         onProgress: setOcrProgress,
       });
       setOcrResultText(result.text);
       setOcrConfidence(result.confidence);
+      setOcrElapsedMs(result.elapsedMs);
       if (result.text) {
         onPageTextsBatch(
           doc.id,
@@ -557,6 +847,26 @@ export function ReaderView({
   );
 
   const indexPct = totalPages > 0 ? Math.min(100, Math.round((indexingPage / totalPages) * 100)) : 0;
+  const readingProgress = useMemo(
+    () => computeReadingProgress(currentPage, totalPages),
+    [currentPage, totalPages]
+  );
+  const activeFilterCss = getReaderFilterCss(filterMode);
+  const showLocalResumeBanner =
+    !resumeBannerDismissed &&
+    !initialPage &&
+    (doc.lastPage || 1) > 1 &&
+    currentPage === doc.lastPage;
+  const showSyncedResumeBanner =
+    Boolean(syncedResumePage) && syncedResumePage !== currentPage && (syncedResumePage || 0) >= 1;
+
+  const handleDoubleTapZoom = useCallback(() => {
+    const fitted = calculateFitWidthScale();
+    const next = computeDoubleTapScale(scale, fitted);
+    setFitToWidth(Math.abs(next - fitted) < 0.02);
+    setScale(next);
+    setZoomInput(`${Math.round(next * 100)}%`);
+  }, [calculateFitWidthScale, scale]);
 
   const renderZoomControls = (inputId: string, showFitLabel: boolean) => (
     <div
@@ -709,6 +1019,43 @@ export function ReaderView({
 
           {/* Right contextual actions */}
           <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
+            {pdfHandle && (
+              <button
+                type="button"
+                onClick={handleToggleAnswerTab}
+                aria-pressed={answerState.answerVisible}
+                aria-label={
+                  answerState.answerVisible
+                    ? `Hide answers tab (saved on page ${answerState.answerPage})`
+                    : `Reveal answers tab on page ${answerState.answerPage}`
+                }
+                title={
+                  answerState.answerVisible
+                    ? `Hide Answers (saves page ${answerState.answerPage})`
+                    : `Open Answers tab (resumes page ${answerState.answerPage})`
+                }
+                data-testid="toggle-answers-btn"
+                className={`hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 min-h-[36px] border ${
+                  answerState.answerVisible
+                    ? 'bg-[#1B5E63] text-white border-[#1B5E63] dark:bg-[#5EB5BC] dark:text-[#111110] dark:border-[#5EB5BC]'
+                    : isMathBook
+                      ? 'border-[#1B5E63]/45 text-[#1B5E63] bg-[#1B5E63]/8 hover:bg-[#1B5E63]/15 dark:border-[#5EB5BC]/50 dark:text-[#5EB5BC] dark:bg-[#5EB5BC]/12'
+                      : 'border-[#E5E3DC] dark:border-[#2E2C28] text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] hover:bg-black/5 dark:hover:bg-white/5'
+                }`}
+              >
+                {answerState.answerVisible ? (
+                  <EyeOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                ) : (
+                  <Columns2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                )}
+                <span>{answerState.answerVisible ? 'Hide Answers' : 'Answers'}</span>
+                {!answerState.answerVisible && (
+                  <span className="hidden xl:inline font-mono-tabular text-[10px] opacity-80">
+                    p.{answerState.answerPage}
+                  </span>
+                )}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => onToggleBookmark(doc.id, currentPage)}
@@ -726,24 +1073,43 @@ export function ReaderView({
             {pdfHandle && (
               <button
                 type="button"
-                onClick={() => setOcrOpen((o) => !o)}
-                aria-pressed={ocrOpen}
-                aria-label="Scan text with OCR"
-                title="Extract text from scanned page (OCR)"
-                className={`sm:hidden p-2 rounded-lg transition-colors min-h-[40px] min-w-[40px] flex items-center justify-center ${
-                  ocrOpen
+                onClick={() => {
+                  setFilterMenuOpen((o) => !o);
+                  setOcrOpen(false);
+                }}
+                aria-pressed={filterMenuOpen || filterMode !== 'normal'}
+                aria-label="Reading filter"
+                title="Page filter (Paper, Sepia, Night, Contrast)"
+                className={`hidden md:flex p-2 rounded-lg transition-colors min-h-[40px] min-w-[40px] items-center justify-center ${
+                  filterMode !== 'normal' || filterMenuOpen
                     ? 'text-[#1B5E63] dark:text-[#5EB5BC] bg-[#1B5E63]/10 dark:bg-[#5EB5BC]/15'
                     : 'text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] hover:bg-black/5 dark:hover:bg-white/5'
                 }`}
               >
-                <ScanText className="w-4 h-4" />
+                <Eye className="w-4 h-4" />
+              </button>
+            )}
+            {pdfHandle && totalPages > 1 && (
+              <button
+                type="button"
+                onClick={() => setThumbnailsOpen((o) => !o)}
+                aria-pressed={thumbnailsOpen}
+                aria-label="Toggle page thumbnails"
+                title="Page thumbnails strip"
+                className={`hidden md:flex p-2 rounded-lg transition-colors min-h-[40px] min-w-[40px] items-center justify-center ${
+                  thumbnailsOpen
+                    ? 'text-[#1B5E63] dark:text-[#5EB5BC] bg-[#1B5E63]/10 dark:bg-[#5EB5BC]/15'
+                    : 'text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] hover:bg-black/5 dark:hover:bg-white/5'
+                }`}
+              >
+                <LayoutGrid className="w-4 h-4" />
               </button>
             )}
             <button
               type="button"
               onClick={onOpenSearch}
               aria-label="Search document and notes"
-              className="p-2 rounded-lg text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] hover:bg-black/5 dark:hover:bg-white/5 min-h-[40px] min-w-[40px] flex items-center justify-center"
+              className="hidden md:flex p-2 rounded-lg text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] hover:bg-black/5 dark:hover:bg-white/5 min-h-[40px] min-w-[40px] items-center justify-center"
             >
               <Search className="w-4 h-4" />
             </button>
@@ -772,10 +1138,112 @@ export function ReaderView({
           </div>
         </div>
 
-        {/* Compact mobile zoom strip inside the header toolbar */}
-        <div className="flex md:hidden items-center justify-center h-9 px-2 border-t border-[#E5E3DC] dark:border-[#2E2C28] bg-[#F8F7F4] dark:bg-[#181715]">
-          {renderZoomControls('reader-zoom-input-mobile', true)}
+        {/* Compact mobile zoom & scan-tools strip inside the header toolbar */}
+        <div className="flex md:hidden items-center justify-between gap-2 h-10 px-2 border-t border-[#E5E3DC] dark:border-[#2E2C28] bg-[#F8F7F4] dark:bg-[#181715] overflow-x-auto">
+          {renderZoomControls('reader-zoom-input-mobile', false)}
+          <div className="flex items-center gap-0.5 shrink-0">
+            {pdfHandle && (
+              <button
+                type="button"
+                onClick={handleToggleAnswerTab}
+                aria-pressed={answerState.answerVisible}
+                aria-label={answerState.answerVisible ? 'Hide answers tab' : 'Reveal answers tab'}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium min-h-[32px] whitespace-nowrap ${
+                  answerState.answerVisible
+                    ? 'bg-[#1B5E63] text-white dark:bg-[#5EB5BC] dark:text-[#111110]'
+                    : isMathBook
+                      ? 'text-[#1B5E63] dark:text-[#5EB5BC] bg-[#1B5E63]/10 dark:bg-[#5EB5BC]/15'
+                      : 'text-[#62605A] dark:text-[#9A968C]'
+                }`}
+              >
+                {answerState.answerVisible ? (
+                  <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
+                ) : (
+                  <Columns2 className="w-3.5 h-3.5" aria-hidden="true" />
+                )}
+                <span>{answerState.answerVisible ? 'Hide' : 'Ans'}</span>
+              </button>
+            )}
+            {pdfHandle && (
+              <button
+                type="button"
+                onClick={() => {
+                  setFilterMenuOpen((o) => !o);
+                  setOcrOpen(false);
+                }}
+                aria-pressed={filterMenuOpen || filterMode !== 'normal'}
+                aria-label="Reading filter"
+                className={`p-1.5 rounded-lg min-h-[34px] min-w-[34px] flex items-center justify-center ${
+                  filterMode !== 'normal' || filterMenuOpen
+                    ? 'text-[#1B5E63] dark:text-[#5EB5BC] bg-[#1B5E63]/10 dark:bg-[#5EB5BC]/15'
+                    : 'text-[#62605A] dark:text-[#9A968C]'
+                }`}
+              >
+                <Eye className="w-4 h-4" />
+              </button>
+            )}
+            {pdfHandle && totalPages > 1 && (
+              <button
+                type="button"
+                onClick={() => setThumbnailsOpen((o) => !o)}
+                aria-pressed={thumbnailsOpen}
+                aria-label="Toggle page thumbnails"
+                className={`p-1.5 rounded-lg min-h-[34px] min-w-[34px] flex items-center justify-center ${
+                  thumbnailsOpen
+                    ? 'text-[#1B5E63] dark:text-[#5EB5BC] bg-[#1B5E63]/10 dark:bg-[#5EB5BC]/15'
+                    : 'text-[#62605A] dark:text-[#9A968C]'
+                }`}
+              >
+                <LayoutGrid className="w-4 h-4" />
+              </button>
+            )}
+            {pdfHandle && (
+              <button
+                type="button"
+                onClick={() => {
+                  setOcrOpen((o) => !o);
+                  setFilterMenuOpen(false);
+                }}
+                aria-pressed={ocrOpen}
+                aria-label="Scan text with OCR"
+                className={`p-1.5 rounded-lg min-h-[34px] min-w-[34px] flex items-center justify-center ${
+                  ocrOpen
+                    ? 'text-[#1B5E63] dark:text-[#5EB5BC] bg-[#1B5E63]/10 dark:bg-[#5EB5BC]/15'
+                    : 'text-[#62605A] dark:text-[#9A968C]'
+                }`}
+              >
+                <ScanText className="w-4 h-4" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onOpenSearch}
+              aria-label="Search document and notes"
+              className="p-1.5 rounded-lg text-[#62605A] dark:text-[#9A968C] min-h-[34px] min-w-[34px] flex items-center justify-center"
+            >
+              <Search className="w-4 h-4" />
+            </button>
+          </div>
         </div>
+
+        {/* Razor-thin live reading progress bar */}
+        {totalPages > 0 && (
+          <div
+            role="progressbar"
+            aria-label="Reading progress"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={readingProgress.percent}
+            title={`Reading progress: ${readingProgress.label} (Page ${currentPage} of ${totalPages})`}
+            className="h-[2.5px] w-full bg-[#E5E3DC]/80 dark:bg-[#2E2C28] overflow-hidden"
+          >
+            <div
+              data-testid="reader-progress-bar"
+              className="h-full bg-[#1B5E63] dark:bg-[#5EB5BC] transition-all duration-200"
+              style={{ width: `${readingProgress.percent}%` }}
+            />
+          </div>
+        )}
       </header>
 
       {/* Desktop Annotation Toolbar (hidden on mobile — bottom thumb bar handles mobile) */}
@@ -895,143 +1363,576 @@ export function ReaderView({
 
       {/* Main Split Workspace */}
       <div className="flex-1 flex min-h-0 relative overflow-hidden">
-        {/* Scrollable PDF Viewport */}
-        <div
-          ref={scrollContainerRef}
-          onTouchStart={(e) => {
-            if (viewMode !== 'page' || toolMode !== 'select' || e.touches.length !== 1) return;
-            swipeStartRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
-          }}
-          onTouchEnd={(e) => {
-            if (viewMode !== 'page' || toolMode !== 'select' || !swipeStartRef.current || e.changedTouches.length !== 1) {
-              swipeStartRef.current = null;
-              return;
-            }
-            const dx = e.changedTouches[0].clientX - swipeStartRef.current.x;
-            const dy = e.changedTouches[0].clientY - swipeStartRef.current.y;
-            swipeStartRef.current = null;
-            if (Math.abs(dx) > 64 && Math.abs(dx) > Math.abs(dy) * 1.4) {
-              if (dx < 0 && currentPage < totalPages) jumpToPage(currentPage + 1);
-              if (dx > 0 && currentPage > 1) jumpToPage(currentPage - 1);
-            }
-          }}
-          className="flex-1 overflow-auto studio-scroll px-3 sm:px-8 py-6 pb-24 sm:pb-10 relative"
-        >
-          {!blob ? (
-            <div className="max-w-md mx-auto my-16 rounded-xl border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] p-8 text-center">
-              <h2 className="font-display text-xl font-semibold text-[#1C1B18] dark:text-[#ECEAE4]">
-                PDF file not stored on this device
-              </h2>
-              <p className="mt-2 text-sm text-[#62605A] dark:text-[#9A968C] leading-relaxed">
-                Your {activeAnnotations.length} synced notes and highlights are already available in the side panel. Download the {formatBytes(doc.sizeBytes)} PDF from your Google Drive (FolioSync PDFs/) folder when on Wi-Fi.
-              </p>
+        {/* Scrollable PDF Viewport (supports pinch-to-zoom, double-tap zoom, swipe turn) */}
+        <div className="flex-1 flex flex-col min-w-0 min-h-0 relative">
+          {/* Subtle Resume Prompt Banner (from Google Drive sync or saved session) */}
+          {showSyncedResumeBanner && syncedResumePage ? (
+            <div
+              role="status"
+              data-testid="resume-prompt-banner"
+              className="no-print shrink-0 flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-[#1B5E63]/10 dark:bg-[#5EB5BC]/15 border-b border-[#1B5E63]/20 dark:border-[#5EB5BC]/25 text-xs text-[#1C1B18] dark:text-[#ECEAE4]"
+            >
+              <span>
+                Synced progress from another device: last read on <strong className="font-mono-tabular">Page {syncedResumePage}</strong>
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    jumpToPage(syncedResumePage);
+                    onDismissSyncedResume?.();
+                  }}
+                  className="rounded-md bg-[#1B5E63] hover:bg-[#14494D] text-white px-2.5 py-1 text-xs font-medium"
+                >
+                  Resume Page {syncedResumePage}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onDismissSyncedResume?.()}
+                  aria-label="Dismiss resume prompt"
+                  className="p-1 text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4]"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          ) : showLocalResumeBanner ? (
+            <div
+              role="status"
+              data-testid="resume-prompt-banner"
+              className="no-print shrink-0 flex flex-wrap items-center justify-between gap-2 px-4 py-1.5 bg-white/85 dark:bg-[#1D1C1A]/90 border-b border-[#E5E3DC] dark:border-[#2E2C28] text-xs text-[#62605A] dark:text-[#9A968C]"
+            >
+              <span className="tabular-nums">
+                Resumed on <strong className="text-[#1C1B18] dark:text-[#ECEAE4]">Page {currentPage}</strong> of {totalPages} ({readingProgress.label})
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    jumpToPage(1);
+                    setResumeBannerDismissed(true);
+                  }}
+                  className="text-[#1B5E63] dark:text-[#5EB5BC] hover:underline font-medium"
+                >
+                  Start from p.1
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setResumeBannerDismissed(true)}
+                  aria-label="Dismiss resume prompt"
+                  className="p-1 hover:text-[#1C1B18] dark:hover:text-[#ECEAE4]"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          ) : null}
+
+          {/* Mobile Q&A Tab Switcher (only shown when Answer tab is revealed on < lg screens) */}
+          {answerState.answerVisible && pdfHandle && (
+            <div
+              role="tablist"
+              aria-label="Question and Answer tabs"
+              className="no-print lg:hidden shrink-0 h-10 px-2 border-b border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] flex items-center justify-between gap-2"
+            >
+              <div className="flex items-center gap-1 h-full">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mobileQaTab === 'questions'}
+                  onClick={() => {
+                    setMobileQaTab('questions');
+                    activePaneRef.current = 'questions';
+                  }}
+                  className={`h-full px-3 text-xs font-semibold border-b-2 transition-colors whitespace-nowrap tabular-nums ${
+                    mobileQaTab === 'questions'
+                      ? 'border-[#1B5E63] dark:border-[#5EB5BC] text-[#1C1B18] dark:text-[#ECEAE4]'
+                      : 'border-transparent text-[#62605A] dark:text-[#9A968C]'
+                  }`}
+                >
+                  Questions · p.{currentPage}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mobileQaTab === 'answers'}
+                  onClick={() => {
+                    setMobileQaTab('answers');
+                    activePaneRef.current = 'answers';
+                  }}
+                  className={`h-full px-3 text-xs font-semibold border-b-2 transition-colors whitespace-nowrap tabular-nums ${
+                    mobileQaTab === 'answers'
+                      ? 'border-[#1B5E63] dark:border-[#5EB5BC] text-[#1C1B18] dark:text-[#ECEAE4]'
+                      : 'border-transparent text-[#62605A] dark:text-[#9A968C]'
+                  }`}
+                >
+                  Answers · p.{answerState.answerPage}
+                </button>
+              </div>
               <button
                 type="button"
-                onClick={onDownloadRemotePdf}
-                className="mt-5 inline-flex items-center gap-2 rounded-lg bg-[#1B5E63] hover:bg-[#14494D] text-white px-4 py-2.5 text-sm font-medium transition-colors"
+                onClick={handleHideAnswerTab}
+                aria-label="Hide answers"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] whitespace-nowrap"
               >
-                <Download className="w-4 h-4" aria-hidden="true" />
-                Download PDF
+                <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
+                Hide
               </button>
             </div>
-          ) : isLoading ? (
-            <div className="max-w-md mx-auto my-20 text-center text-sm text-[#62605A] dark:text-[#9A968C]">
-              Opening {doc.title}…
-            </div>
-          ) : loadError ? (
-            <div className="max-w-md mx-auto my-16 rounded-xl border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] p-6 text-center">
-              <p className="text-sm font-medium text-[#B9382C] dark:text-[#F08A80]">
-                Could not display this PDF
-              </p>
-              <p className="mt-2 text-xs text-[#62605A] dark:text-[#9A968C]">{loadError}</p>
-            </div>
-          ) : pdfHandle ? (
-            viewMode === 'page' ? (
-              <div className="min-h-full flex flex-col items-center justify-start gap-4">
-                <div
-                  key={`${doc.id}-turn-${currentPage}-${turnNonce}`}
-                  data-testid="pdf-page-transition"
-                  data-transition={transitionStyle}
-                  data-direction={turnDirection}
-                  className={
-                    turnNonce === 0
-                      ? 'page-turn-fade'
-                      : transitionStyle === 'fade'
-                        ? 'page-turn-fade'
-                        : turnDirection === 'next'
-                          ? 'page-turn-slide-next'
-                          : 'page-turn-slide-prev'
+          )}
+
+          <div className="flex-1 flex min-w-0 min-h-0 relative overflow-hidden">
+          <div
+            onPointerDown={() => {
+              activePaneRef.current = 'questions';
+            }}
+            className={`${
+              answerState.answerVisible && pdfHandle && mobileQaTab === 'answers'
+                ? 'hidden lg:flex'
+                : 'flex'
+            } flex-1 flex-col min-w-0 min-h-0 relative`}
+          >
+            {answerState.answerVisible && pdfHandle && (
+              <div className="no-print hidden lg:flex shrink-0 h-9 px-3 border-b border-[#E5E3DC] dark:border-[#2E2C28] bg-[#F8F7F4] dark:bg-[#181715] items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-[#1C1B18] dark:text-[#ECEAE4] whitespace-nowrap">
+                  Questions
+                </span>
+                <span className="font-mono-tabular text-[11px] text-[#62605A] dark:text-[#9A968C]">
+                  Page {currentPage} of {totalPages}
+                </span>
+              </div>
+            )}
+          <div
+            ref={scrollContainerRef}
+            onTouchStart={(e) => {
+              if (e.touches.length === 2) {
+                swipeStartRef.current = null;
+                lastTapRef.current = null;
+                const d = Math.hypot(
+                  e.touches[1].clientX - e.touches[0].clientX,
+                  e.touches[1].clientY - e.touches[0].clientY
+                );
+                if (d > 10) {
+                  pinchRef.current = { startDist: d, startScale: scale, currentScale: scale };
+                  setPinchPreviewRatio(1);
+                }
+                return;
+              }
+              if (viewMode !== 'page' || toolMode !== 'select' || e.touches.length !== 1) return;
+              swipeStartRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+            }}
+            onTouchMove={(e) => {
+              if (pinchRef.current && e.touches.length === 2) {
+                const d = Math.hypot(
+                  e.touches[1].clientX - e.touches[0].clientX,
+                  e.touches[1].clientY - e.touches[0].clientY
+                );
+                const nextScale = computePinchZoomScale(
+                  pinchRef.current.startScale,
+                  pinchRef.current.startDist,
+                  d
+                );
+                pinchRef.current.currentScale = nextScale;
+                setPinchPreviewRatio(nextScale / Math.max(0.1, pinchRef.current.startScale));
+              }
+            }}
+            onTouchEnd={(e) => {
+              if (pinchRef.current && e.touches.length < 2) {
+                const committed = pinchRef.current.currentScale;
+                const changed = Math.abs(committed - pinchRef.current.startScale) > 0.02;
+                pinchRef.current = null;
+                setPinchPreviewRatio(1);
+                if (changed) {
+                  setFitToWidth(false);
+                  setScale(committed);
+                  setZoomInput(`${Math.round(committed * 100)}%`);
+                }
+                return;
+              }
+              if (toolMode === 'select' && e.changedTouches.length === 1 && swipeStartRef.current) {
+                const t = e.changedTouches[0];
+                const dx = t.clientX - swipeStartRef.current.x;
+                const dy = t.clientY - swipeStartRef.current.y;
+                swipeStartRef.current = null;
+                if (Math.hypot(dx, dy) < 12) {
+                  const now = Date.now();
+                  const prev = lastTapRef.current;
+                  if (prev && now - prev.time < 310 && Math.hypot(t.clientX - prev.x, t.clientY - prev.y) < 36) {
+                    lastTapRef.current = null;
+                    handleDoubleTapZoom();
+                    return;
                   }
-                >
-                  <PdfPageCanvas
-                    key={`${doc.id}-single-p${currentPage}`}
-                    pdfDoc={pdfHandle.doc}
-                    docId={doc.id}
-                    pageNumber={currentPage}
-                    baseWidth={baseSize.w}
-                    baseHeight={baseSize.h}
-                    scale={scale}
-                    annotations={activeAnnotations}
-                    toolMode={toolMode}
-                    activeColor={activeColor}
-                    selectedAnnotationId={selectedAnnId}
-                    onAddAnnotation={onSaveAnnotation}
-                    onDeleteAnnotation={onDeleteAnnotation}
-                    onSelectAnnotation={handleSelectAnnotation}
-                    forceRender
-                  />
+                  lastTapRef.current = { time: now, x: t.clientX, y: t.clientY };
+                } else if (viewMode === 'page' && Math.abs(dx) > 64 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+                  lastTapRef.current = null;
+                  if (dx < 0 && currentPage < totalPages) jumpToPage(currentPage + 1);
+                  if (dx > 0 && currentPage > 1) jumpToPage(currentPage - 1);
+                }
+              } else {
+                swipeStartRef.current = null;
+              }
+            }}
+            className="flex-1 overflow-auto studio-scroll px-3 sm:px-8 py-6 pb-24 sm:pb-10 relative"
+          >
+            <div
+              style={
+                pinchPreviewRatio !== 1
+                  ? { transform: `scale(${pinchPreviewRatio})`, transformOrigin: 'top center' }
+                  : undefined
+              }
+            >
+              {!blob ? (
+                <div className="max-w-md mx-auto my-16 rounded-xl border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] p-8 text-center">
+                  <h2 className="font-display text-xl font-semibold text-[#1C1B18] dark:text-[#ECEAE4]">
+                    PDF file not stored on this device
+                  </h2>
+                  <p className="mt-2 text-sm text-[#62605A] dark:text-[#9A968C] leading-relaxed">
+                    Your {activeAnnotations.length} synced notes and highlights are already available in the side panel. Download the {formatBytes(doc.sizeBytes)} PDF from your Google Drive (FolioSync PDFs/) folder when on Wi-Fi.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={onDownloadRemotePdf}
+                    className="mt-5 inline-flex items-center gap-2 rounded-lg bg-[#1B5E63] hover:bg-[#14494D] text-white px-4 py-2.5 text-sm font-medium transition-colors"
+                  >
+                    <Download className="w-4 h-4" aria-hidden="true" />
+                    Download PDF
+                  </button>
                 </div>
-                {totalPages > 1 && (
-                  <div className="no-print flex items-center gap-3 text-xs text-[#62605A] dark:text-[#9A968C]">
+              ) : isLoading ? (
+                <div className="max-w-md mx-auto my-20 text-center text-sm text-[#62605A] dark:text-[#9A968C]">
+                  Opening {doc.title}…
+                </div>
+              ) : loadError ? (
+                <div className="max-w-md mx-auto my-16 rounded-xl border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] p-6 text-center">
+                  <p className="text-sm font-medium text-[#B9382C] dark:text-[#F08A80]">
+                    Could not display this PDF
+                  </p>
+                  <p className="mt-2 text-xs text-[#62605A] dark:text-[#9A968C]">{loadError}</p>
+                </div>
+              ) : pdfHandle ? (
+                viewMode === 'page' ? (
+                  <div className="min-h-full w-fit min-w-full flex flex-col items-center justify-start gap-4">
+                    <div
+                      key={`${doc.id}-turn-${currentPage}-${turnNonce}`}
+                      data-testid="pdf-page-transition"
+                      data-transition={transitionStyle}
+                      data-direction={turnDirection}
+                      onDoubleClick={() => {
+                        if (toolMode === 'select') handleDoubleTapZoom();
+                      }}
+                      className={
+                        turnNonce === 0
+                          ? 'page-turn-fade'
+                          : transitionStyle === 'fade'
+                            ? 'page-turn-fade'
+                            : turnDirection === 'next'
+                              ? 'page-turn-slide-next'
+                              : 'page-turn-slide-prev'
+                      }
+                    >
+                      <PdfPageCanvas
+                        key={`${doc.id}-single-p${currentPage}`}
+                        pdfDoc={pdfHandle.doc}
+                        docId={doc.id}
+                        pageNumber={currentPage}
+                        baseWidth={baseSize.w}
+                        baseHeight={baseSize.h}
+                        scale={scale}
+                        annotations={activeAnnotations}
+                        toolMode={toolMode}
+                        activeColor={activeColor}
+                        selectedAnnotationId={selectedAnnId}
+                        onAddAnnotation={onSaveAnnotation}
+                        onDeleteAnnotation={onDeleteAnnotation}
+                        onSelectAnnotation={handleSelectAnnotation}
+                        forceRender
+                        filterMode={filterMode}
+                      />
+                    </div>
+                    {totalPages > 1 && (
+                      <div className="no-print flex items-center gap-3 text-xs text-[#62605A] dark:text-[#9A968C]">
+                        <button
+                          type="button"
+                          disabled={currentPage <= 1}
+                          onClick={() => jumpToPage(currentPage - 1)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] px-3 py-1.5 font-medium text-[#1C1B18] dark:text-[#ECEAE4] hover:border-[#1B5E63] disabled:opacity-40 disabled:pointer-events-none transition-colors"
+                        >
+                          <ChevronLeft className="w-3.5 h-3.5" aria-hidden="true" />
+                          Prev
+                        </button>
+                        <span className="font-mono-tabular">
+                          Page {currentPage} of {totalPages} · {readingProgress.label}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={currentPage >= totalPages}
+                          onClick={() => jumpToPage(currentPage + 1)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] px-3 py-1.5 font-medium text-[#1C1B18] dark:text-[#ECEAE4] hover:border-[#1B5E63] disabled:opacity-40 disabled:pointer-events-none transition-colors"
+                        >
+                          Next
+                          <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="space-y-5">
+                    {pageNumbers.map((pageNum) => (
+                      <PdfPageCanvas
+                        key={`${doc.id}-p${pageNum}`}
+                        pdfDoc={pdfHandle.doc}
+                        docId={doc.id}
+                        pageNumber={pageNum}
+                        baseWidth={baseSize.w}
+                        baseHeight={baseSize.h}
+                        scale={scale}
+                        annotations={activeAnnotations}
+                        toolMode={toolMode}
+                        activeColor={activeColor}
+                        selectedAnnotationId={selectedAnnId}
+                        onAddAnnotation={onSaveAnnotation}
+                        onDeleteAnnotation={onDeleteAnnotation}
+                        onSelectAnnotation={handleSelectAnnotation}
+                        onVisible={handleVisiblePage}
+                        filterMode={filterMode}
+                      />
+                    ))}
+                  </div>
+                )
+              ) : null}
+            </div>
+          </div>
+          </div>
+
+          {/* Independent Answers Pane (side-by-side on lg+, tabbed on mobile) */}
+          {answerState.answerVisible && pdfHandle && (
+            <section
+              aria-label="Answers pane"
+              data-testid="answers-pane"
+              onPointerDown={() => {
+                activePaneRef.current = 'answers';
+              }}
+              className={`${
+                mobileQaTab === 'answers' ? 'flex' : 'hidden lg:flex'
+              } flex-1 flex-col min-w-0 min-h-0 border-l-0 lg:border-l border-[#E5E3DC] dark:border-[#2E2C28] bg-[#EAE7E0] dark:bg-[#0F0F0E]`}
+            >
+              <div className="no-print shrink-0 h-10 lg:h-9 px-2.5 sm:px-3 border-b border-[#E5E3DC] dark:border-[#2E2C28] bg-[#F8F7F4] dark:bg-[#181715] flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="text-xs font-semibold text-[#1B5E63] dark:text-[#5EB5BC] whitespace-nowrap">
+                    Answers
+                  </span>
+                  <div className="flex items-center gap-0.5 ml-1">
                     <button
                       type="button"
-                      disabled={currentPage <= 1}
-                      onClick={() => jumpToPage(currentPage - 1)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] px-3 py-1.5 font-medium text-[#1C1B18] dark:text-[#ECEAE4] hover:border-[#1B5E63] disabled:opacity-40 disabled:pointer-events-none transition-colors"
+                      disabled={answerState.answerPage <= 1}
+                      onClick={() => jumpToAnswerPage(answerState.answerPage - 1)}
+                      aria-label="Previous answer page"
+                      className="p-1 rounded text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-35 disabled:pointer-events-none"
                     >
-                      <ChevronLeft className="w-3.5 h-3.5" aria-hidden="true" />
-                      Prev
+                      <ChevronLeft className="w-3.5 h-3.5" />
                     </button>
-                    <span className="font-mono-tabular">
-                      Page {currentPage} of {totalPages}
-                    </span>
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const parsed = Number.parseInt(answerPageInput, 10);
+                        if (Number.isFinite(parsed)) {
+                          jumpToAnswerPage(parsed);
+                        } else {
+                          setAnswerPageInput(String(answerState.answerPage));
+                        }
+                      }}
+                      className="flex items-center gap-1 text-xs font-mono-tabular text-[#62605A] dark:text-[#9A968C]"
+                    >
+                      <label htmlFor="reader-answer-page-input" className="sr-only">
+                        Answer page number
+                      </label>
+                      <input
+                        id="reader-answer-page-input"
+                        data-testid="answer-page-input"
+                        type="text"
+                        inputMode="numeric"
+                        value={answerPageInput}
+                        onChange={(e) => setAnswerPageInput(e.target.value)}
+                        onBlur={() => {
+                          const parsed = Number.parseInt(answerPageInput, 10);
+                          if (Number.isFinite(parsed)) {
+                            jumpToAnswerPage(parsed);
+                          } else {
+                            setAnswerPageInput(String(answerState.answerPage));
+                          }
+                        }}
+                        className="w-9 text-center rounded border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#141413] text-[#1C1B18] dark:text-[#ECEAE4] py-0.5 text-xs"
+                      />
+                      <span className="whitespace-nowrap text-[11px]">/ {totalPages}</span>
+                    </form>
                     <button
                       type="button"
-                      disabled={currentPage >= totalPages}
-                      onClick={() => jumpToPage(currentPage + 1)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] px-3 py-1.5 font-medium text-[#1C1B18] dark:text-[#ECEAE4] hover:border-[#1B5E63] disabled:opacity-40 disabled:pointer-events-none transition-colors"
+                      disabled={answerState.answerPage >= totalPages}
+                      onClick={() => jumpToAnswerPage(answerState.answerPage + 1)}
+                      aria-label="Next answer page"
+                      className="p-1 rounded text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-35 disabled:pointer-events-none"
                     >
-                      Next
-                      <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+                      <ChevronRight className="w-3.5 h-3.5" />
                     </button>
                   </div>
-                )}
+                </div>
+
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    disabled={answerScale <= MIN_ZOOM}
+                    onClick={() => setAnswerScale((s) => stepZoom(s, 'out'))}
+                    aria-label="Zoom out answer page"
+                    className="p-1 rounded text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] disabled:opacity-35"
+                  >
+                    <ZoomOut className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={answerScale >= MAX_ZOOM}
+                    onClick={() => setAnswerScale((s) => stepZoom(s, 'in'))}
+                    aria-label="Zoom in answer page"
+                    className="p-1 rounded text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] disabled:opacity-35"
+                  >
+                    <ZoomIn className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleHideAnswerTab}
+                    aria-label="Hide answers"
+                    data-testid="hide-answers-pane-btn"
+                    title="Hide answers (keeps this page saved)"
+                    className="hidden lg:inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4] hover:bg-black/5 dark:hover:bg-white/5 ml-1"
+                  >
+                    <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
+                    Hide
+                  </button>
+                </div>
               </div>
-            ) : (
-              <div className="space-y-5">
-                {pageNumbers.map((pageNum) => (
+
+              <div
+                ref={answerScrollRef}
+                className="flex-1 overflow-auto studio-scroll px-3 sm:px-5 py-5 pb-24 sm:pb-10"
+              >
+                <div className="min-h-full w-fit min-w-full flex flex-col items-center justify-start gap-3">
                   <PdfPageCanvas
-                    key={`${doc.id}-p${pageNum}`}
+                    key={`${doc.id}-answer-p${answerState.answerPage}`}
                     pdfDoc={pdfHandle.doc}
                     docId={doc.id}
-                    pageNumber={pageNum}
+                    pageNumber={answerState.answerPage}
                     baseWidth={baseSize.w}
                     baseHeight={baseSize.h}
-                    scale={scale}
+                    scale={answerScale}
                     annotations={activeAnnotations}
-                    toolMode={toolMode}
+                    toolMode="select"
                     activeColor={activeColor}
-                    selectedAnnotationId={selectedAnnId}
-                    onAddAnnotation={onSaveAnnotation}
-                    onDeleteAnnotation={onDeleteAnnotation}
-                    onSelectAnnotation={handleSelectAnnotation}
-                    onVisible={handleVisiblePage}
+                    selectedAnnotationId={null}
+                    onAddAnnotation={noopAnnotation}
+                    onDeleteAnnotation={noopAnnotation}
+                    onSelectAnnotation={noopAnnotation}
+                    forceRender
+                    filterMode={filterMode}
                   />
-                ))}
+                  {totalPages > 1 && (
+                    <div className="no-print flex items-center gap-2 text-[11px] text-[#62605A] dark:text-[#9A968C]">
+                      <button
+                        type="button"
+                        disabled={answerState.answerPage <= 1}
+                        onClick={() => jumpToAnswerPage(answerState.answerPage - 1)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] px-2.5 py-1 font-medium text-[#1C1B18] dark:text-[#ECEAE4] disabled:opacity-40"
+                      >
+                        <ChevronLeft className="w-3 h-3" aria-hidden="true" />
+                        Prev
+                      </button>
+                      <span className="font-mono-tabular">
+                        Answer p.{answerState.answerPage} of {totalPages}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={answerState.answerPage >= totalPages}
+                        onClick={() => jumpToAnswerPage(answerState.answerPage + 1)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] px-2.5 py-1 font-medium text-[#1C1B18] dark:text-[#ECEAE4] disabled:opacity-40"
+                      >
+                        Next
+                        <ChevronRight className="w-3 h-3" aria-hidden="true" />
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
-            )
-          ) : null}
+            </section>
+          )}
+          </div>
+
+          {thumbnailsOpen && pdfHandle && totalPages > 1 && (
+            <ThumbnailStrip
+              pdfDoc={pdfHandle.doc}
+              docId={doc.id}
+              currentPage={currentPage}
+              totalPages={totalPages}
+              bookmarks={doc.bookmarks}
+              annotations={activeAnnotations}
+              filterCss={activeFilterCss}
+              onJumpToPage={jumpToPage}
+              onClose={() => setThumbnailsOpen(false)}
+            />
+          )}
         </div>
+
+        {/* Reading Filter Popover (Night / Sepia / High-Contrast for scanned PDFs) */}
+        {filterMenuOpen && (
+          <div
+            role="dialog"
+            aria-label="Reading filter presets"
+            data-testid="reader-filter-popover"
+            className={`no-print absolute top-3 left-3 right-3 sm:left-auto sm:w-[260px] z-40 rounded-xl border border-[#E5E3DC] dark:border-[#2E2C28] bg-white dark:bg-[#1D1C1A] shadow-xl p-3 space-y-2 ${
+              sidebarOpen ? 'sm:right-[336px] lg:right-[400px]' : 'sm:right-4'
+            }`}
+          >
+            <div className="flex items-center justify-between px-1">
+              <span className="text-xs font-semibold text-[#1C1B18] dark:text-[#ECEAE4]">
+                Scan reading filter
+              </span>
+              <button
+                type="button"
+                onClick={() => setFilterMenuOpen(false)}
+                aria-label="Close filter menu"
+                className="p-0.5 text-[#62605A] dark:text-[#9A968C] hover:text-[#1C1B18] dark:hover:text-[#ECEAE4]"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <div className="space-y-1">
+              {READER_FILTER_ORDER.map((id) => {
+                const preset = READER_FILTER_PRESETS[id];
+                const active = filterMode === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setFilterMode(id)}
+                    className={`w-full text-left px-3 py-2 rounded-lg border transition-colors ${
+                      active
+                        ? 'border-[#1B5E63] dark:border-[#5EB5BC] bg-[#1B5E63]/10 dark:bg-[#5EB5BC]/15'
+                        : 'border-transparent hover:bg-[#F8F7F4] dark:hover:bg-[#242320]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-medium text-[#1C1B18] dark:text-[#ECEAE4]">
+                        {preset.label}
+                      </span>
+                      {active && <Check className="w-3.5 h-3.5 text-[#1B5E63] dark:text-[#5EB5BC]" />}
+                    </div>
+                    <p className="text-[11px] text-[#62605A] dark:text-[#9A968C] mt-0.5">
+                      {preset.hint}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {/* OCR Panel Overlay (anchored cleanly inside reader, left of sidebar when open) */}
         {ocrOpen && (
@@ -1080,6 +1981,33 @@ export function ReaderView({
                 <option value="ben">Bangla (বাংলা)</option>
               </select>
             </div>
+
+            <label className="flex items-center gap-2 text-[11px] text-[#62605A] dark:text-[#9A968C] cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={ocrEnhanceScan}
+                disabled={ocrRunning}
+                onChange={(e) => setOcrEnhanceScan(e.target.checked)}
+                className="rounded border-[#E5E3DC] accent-[#1B5E63]"
+              />
+              Enhance faint scan contrast & sharpen Bangla/English text
+            </label>
+
+            <label className="flex items-center gap-2 text-[11px] text-[#62605A] dark:text-[#9A968C] cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={autoOcrWhileReading}
+                onChange={(e) => setAutoOcrWhileReading(e.target.checked)}
+                className="rounded border-[#E5E3DC] accent-[#1B5E63]"
+              />
+              Auto-index current page quietly while reading
+            </label>
+
+            {quietOcrPage !== null && !ocrRunning && (
+              <div className="text-[11px] text-[#1B5E63] dark:text-[#5EB5BC]">
+                Quietly indexing page {quietOcrPage} for search…
+              </div>
+            )}
 
             <div className="flex items-center gap-2">
               <button
@@ -1131,9 +2059,11 @@ export function ReaderView({
               <div className="space-y-2">
                 <div className="flex items-center justify-between text-[11px] text-[#62605A] dark:text-[#9A968C]">
                   <span>Indexed for offline search</span>
-                  {ocrConfidence !== null && (
-                    <span className="font-mono-tabular">{ocrConfidence}% confidence</span>
-                  )}
+                  <span className="font-mono-tabular">
+                    {ocrConfidence !== null ? `${ocrConfidence}%` : ''}
+                    {ocrConfidence !== null && ocrElapsedMs !== null ? ' · ' : ''}
+                    {ocrElapsedMs !== null ? `${(ocrElapsedMs / 1000).toFixed(1)}s` : ''}
+                  </span>
                 </div>
                 <textarea
                   aria-label="Extracted OCR text"
@@ -1158,16 +2088,6 @@ export function ReaderView({
                   >
                     <StickyNote className="w-3.5 h-3.5" />
                     Save as Note
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onAskTutorWithText(`${doc.title} · Page ${currentPage}`, ocrResultText);
-                    }}
-                    className="inline-flex items-center gap-1 rounded-lg bg-[#1B5E63] hover:bg-[#14494D] text-white px-2.5 py-1.5 text-xs font-medium"
-                  >
-                    <Sparkles className="w-3.5 h-3.5" />
-                    Ask Tutor
                   </button>
                 </div>
               </div>

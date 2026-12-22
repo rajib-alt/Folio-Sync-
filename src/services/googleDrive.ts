@@ -4,6 +4,7 @@ import type {
   DriveNoteFile,
   DrivePdfFile,
   DriveQuotaInfo,
+  LibrarySubject,
   PdfDocumentMeta,
 } from '../types';
 import {
@@ -25,12 +26,20 @@ import {
   mapRawDriveFile,
   mapRawDriveNoteFile,
   mergeBookmarkSets,
+  mergeReadingProgress,
   parseDriveNoteSidecar,
   parseDriveQuota,
   parseResumableRangeEnd,
   sanitizeDriveFileName,
 } from '../utils/googleDriveUtils';
 import { mergeAnnotationSets } from '../utils/syncMerge';
+import {
+  DRIVE_STUDY_SYNC_DOC_ID,
+  DRIVE_STUDY_SYNC_FILE_NAME,
+  mergeStudySyncPayloads,
+  parseStudySyncPayload,
+  type StudySyncPayload,
+} from '../utils/studySync';
 
 const DRIVE_API = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3';
@@ -296,6 +305,12 @@ export async function syncDocNotesOnDrive(params: {
 }): Promise<{
   mergedAnnotations: AnnotationRecord[];
   mergedBookmarks: BookmarkEntry[];
+  lastPage: number;
+  lastPageUpdatedAt: number;
+  readingTimeMs: number;
+  completedAt?: number;
+  subject?: LibrarySubject;
+  remoteAdvancedPage: boolean;
   pushed: boolean;
   fileId: string;
   syncedAt: number;
@@ -333,6 +348,7 @@ export async function syncDocNotesOnDrive(params: {
 
   let remoteAnnotations: AnnotationRecord[] = [];
   let remoteBookmarks: BookmarkEntry[] = [];
+  let remoteParsed: ReturnType<typeof parseDriveNoteSidecar> = null;
   let remoteSnapshot = '';
 
   if (existingFileId) {
@@ -345,11 +361,16 @@ export async function syncDocNotesOnDrive(params: {
       const rawJson = (await dlRes.json()) as unknown;
       const parsed = parseDriveNoteSidecar(rawJson);
       if (parsed) {
+        remoteParsed = parsed;
         remoteAnnotations = parsed.annotations;
         remoteBookmarks = parsed.bookmarks;
         remoteSnapshot = JSON.stringify({
           annotations: parsed.annotations,
           bookmarks: parsed.bookmarks,
+          lastPage: parsed.lastPage ?? 1,
+          readingTimeMs: parsed.readingTimeMs ?? 0,
+          completedAt: parsed.completedAt ?? null,
+          subject: parsed.subject ?? null,
         });
       }
     } catch {
@@ -360,9 +381,14 @@ export async function syncDocNotesOnDrive(params: {
 
   const mergedAnnotations = mergeAnnotationSets(localAnnotations, remoteAnnotations);
   const mergedBookmarks = mergeBookmarkSets(doc.bookmarks || [], remoteBookmarks);
+  const mergedProgress = mergeReadingProgress(doc, remoteParsed);
   const mergedSnapshot = JSON.stringify({
     annotations: mergedAnnotations,
     bookmarks: mergedBookmarks,
+    lastPage: mergedProgress.lastPage,
+    readingTimeMs: mergedProgress.readingTimeMs,
+    completedAt: mergedProgress.completedAt ?? null,
+    subject: mergedProgress.subject ?? null,
   });
 
   const needsPush = !existingFileId || mergedSnapshot !== remoteSnapshot;
@@ -370,8 +396,16 @@ export async function syncDocNotesOnDrive(params: {
   let fileId = existingFileId || '';
 
   if (needsPush) {
+    const docForPush: PdfDocumentMeta = {
+      ...doc,
+      lastPage: mergedProgress.lastPage,
+      lastPageUpdatedAt: mergedProgress.lastPageUpdatedAt,
+      readingTimeMs: mergedProgress.readingTimeMs,
+      ...(mergedProgress.completedAt ? { completedAt: mergedProgress.completedAt } : {}),
+      ...(mergedProgress.subject ? { subject: mergedProgress.subject } : {}),
+    };
     const sidecar = buildDriveNoteSidecar({
-      doc,
+      doc: docForPush,
       annotations: mergedAnnotations,
       bookmarks: mergedBookmarks,
       updatedAt: now,
@@ -390,6 +424,12 @@ export async function syncDocNotesOnDrive(params: {
   return {
     mergedAnnotations,
     mergedBookmarks,
+    lastPage: mergedProgress.lastPage,
+    lastPageUpdatedAt: mergedProgress.lastPageUpdatedAt,
+    readingTimeMs: mergedProgress.readingTimeMs,
+    ...(mergedProgress.completedAt ? { completedAt: mergedProgress.completedAt } : {}),
+    ...(mergedProgress.subject ? { subject: mergedProgress.subject } : {}),
+    remoteAdvancedPage: mergedProgress.remoteAdvancedPage,
     pushed: needsPush,
     fileId,
     syncedAt: now,
@@ -566,4 +606,72 @@ export async function deleteDrivePdf(token: string, fileId: string): Promise<voi
     );
   }
   await assertOk(res, 'Could not delete file from Google Drive');
+}
+
+/**
+ * Conflict-safe sync for daily study goals and reading activity
+ * stored inside `FolioSync PDFs/notes/`.
+ */
+export async function syncStudyGoalsOnDrive(params: {
+  token: string;
+  notesFolderId: string;
+  localPayload: StudySyncPayload;
+}): Promise<{ merged: StudySyncPayload; pushed: boolean; fileId: string }> {
+  const { token, notesFolderId, localPayload } = params;
+  const query = encodeURIComponent(
+    `'${notesFolderId.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}' in parents and name = '${DRIVE_STUDY_SYNC_FILE_NAME}' and trashed = false`
+  );
+  const searchRes = await fetch(`${DRIVE_API}/files?q=${query}&fields=files(id,name)&pageSize=3`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  await assertOk(searchRes, 'Could not search study goals sync file on Google Drive');
+  const searchData = (await searchRes.json()) as { files?: Array<{ id?: string }> };
+  const existingFileId = searchData.files?.[0]?.id;
+
+  let remotePayload: StudySyncPayload | null = null;
+  let remoteSnapshot = '';
+
+  if (existingFileId) {
+    const dlRes = await fetch(
+      `${DRIVE_API}/files/${encodeURIComponent(existingFileId)}?alt=media`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    await assertOk(dlRes, 'Could not read study goals sync file from Google Drive');
+    try {
+      const parsed = parseStudySyncPayload(await dlRes.json());
+      if (parsed) {
+        remotePayload = parsed;
+        remoteSnapshot = JSON.stringify({
+          studyGoals: parsed.studyGoals,
+          studyGoalsUpdatedAt: parsed.studyGoalsUpdatedAt,
+          studyActivity: parsed.studyActivity,
+        });
+      }
+    } catch {
+      remoteSnapshot = '';
+    }
+  }
+
+  const merged = mergeStudySyncPayloads(localPayload, remotePayload);
+  const mergedSnapshot = JSON.stringify({
+    studyGoals: merged.studyGoals,
+    studyGoalsUpdatedAt: merged.studyGoalsUpdatedAt,
+    studyActivity: merged.studyActivity,
+  });
+
+  const needsPush = !existingFileId || mergedSnapshot !== remoteSnapshot;
+  let fileId = existingFileId || '';
+  if (needsPush) {
+    const saved = await uploadJsonMultipart({
+      token,
+      fileName: DRIVE_STUDY_SYNC_FILE_NAME,
+      parentFolderId: notesFolderId,
+      docId: DRIVE_STUDY_SYNC_DOC_ID,
+      jsonString: JSON.stringify({ ...merged, updatedAt: Date.now() }),
+      existingFileId,
+    });
+    fileId = saved.id;
+  }
+
+  return { merged, pushed: needsPush, fileId };
 }

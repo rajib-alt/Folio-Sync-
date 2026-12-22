@@ -7,7 +7,6 @@ import {
   togglePageBookmark,
   updateBookmarkLabel,
 } from './bookmarks';
-import { sanitizeResourceUrl } from './tutorStorage';
 
 test('togglePageBookmark adds, sorts, and removes page bookmarks cleanly', () => {
   const step1 = togglePageBookmark(undefined, 7, 100, 'Key chart');
@@ -46,13 +45,4 @@ test('updateBookmarkLabel and removePageBookmark preserve ordering', () => {
     removed.map((b) => b.page),
     [3]
   );
-});
-
-test('sanitizeResourceUrl allows only http/https schemes', () => {
-  assert.equal(sanitizeResourceUrl('https://example.com/notes'), 'https://example.com/notes');
-  assert.equal(sanitizeResourceUrl('example.com/study'), 'https://example.com/study');
-  assert.equal(sanitizeResourceUrl('http://localhost:3000/page'), 'http://localhost:3000/page');
-  assert.equal(sanitizeResourceUrl('javascript:alert(1)'), null);
-  assert.equal(sanitizeResourceUrl('data:text/html,<script>alert(1)</script>'), null);
-  assert.equal(sanitizeResourceUrl('   '), null);
 });
